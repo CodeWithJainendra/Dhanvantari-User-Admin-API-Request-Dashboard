@@ -16,6 +16,32 @@ import {
   revokeToken
 } from './oauth.js';
 import {
+  codeChallengeFromVerifier,
+  ensureOidcSigningKey,
+  exchangeAuthorizationCodeForTokens,
+  exchangeRefreshToken,
+  getJwksResponse,
+  introspectTokenValue,
+  issueAuthorizationCode,
+  normalizeScope,
+  parseScope,
+  resolveUserInfo,
+  revokeTokenByValue,
+  rotateOidcSigningKeyNow
+} from './oidcProvider.js';
+import {
+  consumePushedAuthorizationRequest,
+  createPushedAuthorizationRequest,
+  deleteOidcClient,
+  getOidcClient,
+  hasOidcConsent,
+  listOidcClients,
+  rotateOidcClientSecret,
+  saveOidcConsent,
+  upsertOidcClient,
+  verifyClientSecret
+} from './oidcStore.js';
+import {
   createSession,
   getSession,
   touchSession,
@@ -24,10 +50,10 @@ import {
 } from './sessionStore.js';
 import {
   createUser,
-  verifyUserCredentials,
-  verifyAdminCredentials,
+  verifyUserCredentialsDetailed,
+  verifyAdminCredentialsDetailed,
   ensureDefaultAdmin,
-  isEmailInUse,
+  isEmailInUseAsync,
   listUsers,
   countPendingUsers,
   approveUserById,
@@ -84,6 +110,13 @@ const {
   OAUTH_JWKS_URI,
   OAUTH_AUDIENCE = OAUTH_CLIENT_ID,
   OAUTH_REVOCATION_ENDPOINT,
+  OIDC_ISSUER,
+  OIDC_CLIENT_ID,
+  OIDC_CLIENT_SECRET,
+  OIDC_REDIRECT_URIS = '',
+  OIDC_ALLOWED_SCOPES = 'openid profile email',
+  OIDC_CLIENT_CONFIDENTIAL = 'false',
+  OIDC_SIGNING_KEY_ROTATE_INTERVAL_HOURS = '720',
   REQUIRE_MFA = 'false',
   STRICT_SESSION_BINDING = 'false',
   ADMIN_DEFAULT_USERNAME = 'Admin',
@@ -112,6 +145,30 @@ const requireAdminApprovalForSignup = REQUIRE_ADMIN_APPROVAL_FOR_SIGNUP === 'tru
 const faceAuthEnabled = FACE_AUTH_ENABLED === 'true';
 const faceAuthSessionTtlMs = Number(FACE_AUTH_SESSION_TTL_MS) || 300000;
 const clientOrigin = new URL(CLIENT_URL).origin;
+const oidcIssuer = OIDC_ISSUER || `http://localhost:${PORT}`;
+const oidcDefaultClientId = OIDC_CLIENT_ID || 'doctorsapp-web';
+const oidcDefaultClientSecret = OIDC_CLIENT_SECRET || null;
+const oidcDefaultRedirectUris = OIDC_REDIRECT_URIS
+  ? OIDC_REDIRECT_URIS.split(',').map((item) => item.trim()).filter(Boolean)
+  : [CLIENT_URL];
+const oidcDashboardCallbackPath = '/auth/oidc/callback';
+const oidcDashboardCallbackUri = `${oidcIssuer}${oidcDashboardCallbackPath}`;
+const oidcLoopbackDashboardCallbackUris = Array.from(new Set([
+  `http://127.0.0.1:${PORT}${oidcDashboardCallbackPath}`,
+  `http://localhost:${PORT}${oidcDashboardCallbackPath}`
+]));
+const oidcSeedRedirectUris = Array.from(new Set([
+  ...oidcDefaultRedirectUris,
+  oidcDashboardCallbackUri,
+  ...oidcLoopbackDashboardCallbackUris
+]));
+const oidcDefaultAllowedScopes = OIDC_ALLOWED_SCOPES
+  .split(/\s+/)
+  .map((scope) => scope.trim())
+  .filter(Boolean);
+const oidcDefaultClientConfidential = OIDC_CLIENT_CONFIDENTIAL === 'true';
+const oidcSigningKeyRotateIntervalMsRaw = Math.max(24, Number(OIDC_SIGNING_KEY_ROTATE_INTERVAL_HOURS) || 720) * 60 * 60 * 1000;
+const oidcSigningKeyRotateIntervalMs = Math.min(oidcSigningKeyRotateIntervalMsRaw, 2_147_000_000);
 const oauthEnabled = Boolean(
   OAUTH_CLIENT_ID &&
   OAUTH_REDIRECT_URI &&
@@ -123,7 +180,7 @@ const oauthEnabled = Boolean(
 const authCookieMaxAgeMs = 1000 * 60 * 10;
 
 if (isProduction) {
-  const requiredHttpsEndpoints = [CLIENT_URL];
+  const requiredHttpsEndpoints = [CLIENT_URL, oidcIssuer];
 
   if (oauthEnabled) {
     requiredHttpsEndpoints.push(
@@ -153,6 +210,27 @@ await ensureDefaultAdmin({
   username: ADMIN_DEFAULT_USERNAME,
   password: ADMIN_DEFAULT_PASSWORD
 });
+await upsertOidcClient({
+  clientId: oidcDefaultClientId,
+  clientSecret: oidcDefaultClientSecret,
+  redirectUris: oidcSeedRedirectUris,
+  allowedScopes: oidcDefaultAllowedScopes,
+  confidential: oidcDefaultClientConfidential
+});
+await ensureOidcSigningKey();
+setInterval(async () => {
+  try {
+    await rotateOidcSigningKeyNow();
+    logSecurityEvent('oidc_signing_key_rotated', {
+      issuer: oidcIssuer
+    });
+  } catch (error) {
+    logSecurityEvent('oidc_signing_key_rotation_failed', {
+      issuer: oidcIssuer,
+      error: error.message
+    });
+  }
+}, oidcSigningKeyRotateIntervalMs).unref();
 
 app.disable('x-powered-by');
 if (isProduction) {
@@ -167,6 +245,7 @@ app.use(helmet({
   } : false
 }));
 app.use(express.json({ limit: '10kb' }));
+app.use(express.urlencoded({ extended: false, limit: '10kb' }));
 app.use(cookieParser(COOKIE_SIGNING_SECRET));
 app.use(cors({
   origin: clientOrigin,
@@ -343,10 +422,1167 @@ app.get('/', (_req, res) => {
   });
 });
 
+function oauthErrorResponse({
+  res,
+  status = 400,
+  error,
+  description,
+  redirectUri = null,
+  state = null
+}) {
+  if (redirectUri) {
+    const url = new URL(redirectUri);
+    url.searchParams.set('error', error);
+    if (description) {
+      url.searchParams.set('error_description', description);
+    }
+    if (state) {
+      url.searchParams.set('state', state);
+    }
+    return res.redirect(url.toString());
+  }
+
+  return res.status(status).json({
+    error,
+    error_description: description
+  });
+}
+
+function htmlEscape(input) {
+  return String(input || '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('\'', '&#39;');
+}
+
+function parseClientCredentials(req) {
+  const clientAssertionType = req.body?.client_assertion_type
+    ? String(req.body.client_assertion_type)
+    : null;
+  const clientAssertion = req.body?.client_assertion
+    ? String(req.body.client_assertion)
+    : null;
+  const authorization = req.get('authorization') || '';
+  if (authorization.startsWith('Basic ')) {
+    try {
+      const decoded = Buffer.from(authorization.slice('Basic '.length), 'base64').toString('utf8');
+      const separator = decoded.indexOf(':');
+      if (separator > -1) {
+        return {
+          clientId: decoded.slice(0, separator),
+          clientSecret: decoded.slice(separator + 1),
+          clientAssertionType,
+          clientAssertion
+        };
+      }
+    } catch {
+      return {
+        clientId: null,
+        clientSecret: null,
+        clientAssertionType,
+        clientAssertion
+      };
+    }
+  }
+
+  return {
+    clientId: req.body?.client_id || null,
+    clientSecret: req.body?.client_secret || null,
+    clientAssertionType,
+    clientAssertion
+  };
+}
+
+function parsePositiveInt(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return null;
+  }
+  return Math.floor(parsed);
+}
+
+function encodeQuery(params = {}) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') {
+      continue;
+    }
+    search.set(key, String(value));
+  }
+  return search.toString();
+}
+
+function resolveRequestOrigin(req) {
+  if (isProduction) {
+    const forwardedProto = req.get('x-forwarded-proto');
+    const proto = forwardedProto ? String(forwardedProto).split(',')[0].trim() : 'https';
+    return `${proto}://${req.get('host')}`;
+  }
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+async function resolvePrincipalFromLogin(login, password) {
+  let principal = null;
+  let authFailure = null;
+
+  if (login.includes('@')) {
+    const result = await verifyUserCredentialsDetailed({ email: login, password });
+    principal = result.user;
+    authFailure = result;
+  } else {
+    const result = await verifyAdminCredentialsDetailed({ username: login, password });
+    principal = result.user;
+    authFailure = result;
+  }
+
+  return { principal, authFailure };
+}
+
+async function buildDashboardAuthorizeUrl(req, loginHint = '') {
+  const verifier = randomToken(64);
+  const nonce = randomToken(24);
+  const runtimeIssuer = resolveRequestOrigin(req);
+  const runtimeCallbackUri = `${runtimeIssuer}${oidcDashboardCallbackPath}`;
+  const txState = {
+    nonce,
+    verifier,
+    callbackUri: runtimeCallbackUri,
+    createdAt: Date.now()
+  };
+  const stateToken = sealState(txState, COOKIE_SIGNING_SECRET);
+
+  const registeredClient = await getOidcClient(oidcDefaultClientId);
+  const allowedScopeSet = new Set(
+    (registeredClient?.allowedScopes || oidcDefaultAllowedScopes)
+      .map((item) => String(item || '').trim())
+      .filter(Boolean)
+  );
+
+  const requestedScopes = ['openid', 'profile', 'email'].filter((scope) => allowedScopeSet.has(scope));
+  if (allowedScopeSet.has('offline_access')) {
+    requestedScopes.push('offline_access');
+  }
+  if (!requestedScopes.includes('openid')) {
+    throw new Error('OIDC client is misconfigured: openid scope is required');
+  }
+
+  const authorizeUrl = new URL(`${runtimeIssuer}/oauth/authorize`);
+  authorizeUrl.searchParams.set('response_type', 'code');
+  authorizeUrl.searchParams.set('client_id', oidcDefaultClientId);
+  authorizeUrl.searchParams.set('redirect_uri', runtimeCallbackUri);
+  authorizeUrl.searchParams.set('scope', requestedScopes.join(' '));
+  authorizeUrl.searchParams.set('state', stateToken);
+  authorizeUrl.searchParams.set('code_challenge', codeChallengeFromVerifier(verifier));
+  authorizeUrl.searchParams.set('code_challenge_method', 'S256');
+  authorizeUrl.searchParams.set('nonce', nonce);
+  if (loginHint) {
+    authorizeUrl.searchParams.set('login_hint', loginHint);
+  }
+
+  return authorizeUrl.toString();
+}
+
+async function isAllowedPostLogoutRedirect(redirectUri) {
+  if (!redirectUri) return false;
+
+  let parsed = null;
+  try {
+    parsed = new URL(redirectUri);
+  } catch {
+    return false;
+  }
+
+  const clients = await listOidcClients();
+  const allowedUris = new Set([CLIENT_URL, ...clients.flatMap((client) => client.redirectUris || [])]);
+  if (allowedUris.has(parsed.toString())) {
+    return true;
+  }
+
+  return false;
+}
+
+function renderConsentPage({
+  clientId,
+  scope,
+  redirectUri,
+  state
+}) {
+  const escapedClientId = htmlEscape(clientId);
+  const escapedScope = htmlEscape(scope);
+  const escapedRedirect = htmlEscape(redirectUri);
+  const escapedState = htmlEscape(state);
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Consent</title>
+  <style>
+    body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; background:#f4f6f8; margin:0; padding:24px; }
+    .card { max-width:560px; margin:40px auto; background:#fff; border-radius:12px; padding:24px; box-shadow:0 8px 30px rgba(0,0,0,.08); }
+    h1 { margin:0 0 8px; font-size:24px; color:#111827; }
+    p { margin:8px 0; color:#374151; }
+    .meta { font-size:13px; color:#6b7280; }
+    .actions { display:flex; gap:12px; margin-top:20px; }
+    button { border:0; border-radius:8px; padding:10px 14px; font-weight:600; cursor:pointer; }
+    .approve { background:#0f766e; color:#fff; }
+    .deny { background:#e5e7eb; color:#111827; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Authorize access</h1>
+    <p><strong>${escapedClientId}</strong> is requesting the following scopes:</p>
+    <p>${escapedScope}</p>
+    <p class="meta">Redirect URI: ${escapedRedirect}</p>
+    <form method="post" action="/oauth/consent">
+      <input type="hidden" name="decision" value="approve" />
+      <input type="hidden" name="state" value="${escapedState}" />
+      <div class="actions">
+        <button class="approve" type="submit">Approve</button>
+      </div>
+    </form>
+    <form method="post" action="/oauth/consent">
+      <input type="hidden" name="decision" value="deny" />
+      <input type="hidden" name="state" value="${escapedState}" />
+      <div class="actions">
+        <button class="deny" type="submit">Deny</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>`;
+}
+
+app.get('/.well-known/openid-configuration', noStore, (_req, res) => {
+  return res.json({
+    issuer: oidcIssuer,
+    authorization_endpoint: `${oidcIssuer}/oauth/authorize`,
+    token_endpoint: `${oidcIssuer}/oauth/token`,
+    userinfo_endpoint: `${oidcIssuer}/oauth/userinfo`,
+    jwks_uri: `${oidcIssuer}/oauth/jwks`,
+    revocation_endpoint: `${oidcIssuer}/oauth/revoke`,
+    introspection_endpoint: `${oidcIssuer}/oauth/introspect`,
+    end_session_endpoint: `${oidcIssuer}/oauth/logout`,
+    pushed_authorization_request_endpoint: `${oidcIssuer}/oauth/par`,
+    response_types_supported: ['code'],
+    subject_types_supported: ['public'],
+    id_token_signing_alg_values_supported: ['RS256'],
+    code_challenge_methods_supported: ['S256'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'none'],
+    introspection_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+    revocation_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+    prompt_values_supported: ['none', 'login', 'consent'],
+    claims_parameter_supported: false,
+    scopes_supported: ['openid', 'profile', 'email', 'offline_access']
+  });
+});
+
+app.get('/oauth/jwks', noStore, async (_req, res) => {
+  return res.json(await getJwksResponse());
+});
+
+app.get('/oauth/login', authRateLimit, noStore, (req, res) => {
+  const tx = unsealState(req.signedCookies.oidc_tx, COOKIE_SIGNING_SECRET);
+  if (!tx || Date.now() - tx.createdAt > authCookieMaxAgeMs) {
+    return res.status(400).send('OIDC login transaction is missing or expired.');
+  }
+
+  const error = req.query.error ? `<p style="color:#b91c1c">${htmlEscape(req.query.error)}</p>` : '';
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sign in</title>
+  <style>
+    body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; background:#f4f6f8; margin:0; padding:24px; }
+    .card { max-width:420px; margin:40px auto; background:#fff; border-radius:12px; padding:24px; box-shadow:0 8px 30px rgba(0,0,0,.08); }
+    label { display:block; font-size:14px; margin:12px 0 6px; color:#1f2937; }
+    input { width:100%; box-sizing:border-box; padding:10px; border:1px solid #d1d5db; border-radius:8px; font-size:14px; }
+    button { margin-top:16px; width:100%; background:#0f766e; color:#fff; border:0; border-radius:8px; padding:11px 14px; font-weight:600; cursor:pointer; }
+    h1 { margin:0 0 4px; font-size:22px; color:#111827; }
+    p { color:#4b5563; margin:0 0 12px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Sign in to DoctorsApp</h1>
+    <p>Use your email or username and password.</p>
+    ${error}
+    <form method="post" action="/oauth/login" autocomplete="on">
+      <label for="login">Email or username</label>
+      <input id="login" name="login" type="text" required />
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required />
+      <button type="submit">Continue</button>
+    </form>
+  </main>
+</body>
+</html>`;
+
+  return res.status(200).send(html);
+});
+
+app.post('/oauth/login', authRateLimit, noStore, async (req, res) => {
+  const tx = unsealState(req.signedCookies.oidc_tx, COOKIE_SIGNING_SECRET);
+  if (!tx || Date.now() - tx.createdAt > authCookieMaxAgeMs) {
+    return res.status(400).send('OIDC login transaction is missing or expired.');
+  }
+
+  const login = String(req.body?.login || '').trim();
+  const password = String(req.body?.password || '');
+  if (!login || !password) {
+    return res.redirect('/oauth/login?error=Email%2Fusername%20and%20password%20are%20required');
+  }
+
+  const { principal, authFailure } = await resolvePrincipalFromLogin(login, password);
+
+  if (!principal) {
+    if (authFailure?.reason === 'locked') {
+      return res.redirect('/oauth/login?error=Account%20temporarily%20locked');
+    }
+    return res.redirect('/oauth/login?error=Invalid%20credentials');
+  }
+  if (principal.status === 'pending') {
+    return res.redirect('/oauth/login?error=Account%20approval%20is%20pending');
+  }
+
+  const previousSessionId = req.signedCookies.sid;
+  if (previousSessionId) {
+    await deleteSession(previousSessionId);
+  }
+
+  const user = { ...principal, sub: principal.id };
+  const { id: sessionId, csrfToken } = await createSession({
+    user,
+    authType: 'local_user',
+    authenticatedAt: Date.now(),
+    amr: ['pwd'],
+    acr: 'urn:doctorsapp:acr:pwd'
+  }, {
+    ip: req.ip,
+    userAgent: req.get('user-agent') || null
+  });
+  setSessionCookies(res, sessionId, csrfToken);
+
+  return res.redirect('/oauth/authorize');
+});
+
+app.get('/oauth/consent', authRateLimit, noStore, async (req, res) => {
+  const tx = unsealState(req.signedCookies.oidc_tx, COOKIE_SIGNING_SECRET);
+  if (!tx || Date.now() - tx.createdAt > authCookieMaxAgeMs) {
+    return res.status(400).send('OIDC consent transaction is missing or expired.');
+  }
+
+  const session = await getSession(req.signedCookies.sid);
+  if (!session?.user?.sub) {
+    return res.redirect('/oauth/login');
+  }
+
+  return res.status(200).send(renderConsentPage({
+    clientId: tx.clientId,
+    scope: tx.scope,
+    redirectUri: tx.redirectUri,
+    state: tx.state
+  }));
+});
+
+app.post('/oauth/consent', authRateLimit, noStore, async (req, res) => {
+  const tx = unsealState(req.signedCookies.oidc_tx, COOKIE_SIGNING_SECRET);
+  if (!tx || Date.now() - tx.createdAt > authCookieMaxAgeMs) {
+    return res.status(400).send('OIDC consent transaction is missing or expired.');
+  }
+
+  const decision = String(req.body?.decision || '').toLowerCase();
+  const state = String(req.body?.state || '');
+  if (!decision || !state || state !== tx.state) {
+    return res.status(400).send('Invalid consent form submission.');
+  }
+
+  const session = await getSession(req.signedCookies.sid);
+  if (!session?.user?.sub) {
+    return res.redirect('/oauth/login');
+  }
+
+  if (decision !== 'approve') {
+    return oauthErrorResponse({
+      res,
+      error: 'access_denied',
+      description: 'User denied consent',
+      redirectUri: tx.redirectUri,
+      state: tx.state
+    });
+  }
+
+  await saveOidcConsent({
+    userSub: session.user.sub,
+    clientId: tx.clientId,
+    scopes: parseScope(tx.scope)
+  });
+  const nextPrompt = parseScope(tx.prompt || '')
+    .filter((value) => value !== 'consent')
+    .join(' ');
+
+  return res.redirect(`/oauth/authorize?${encodeQuery({
+    response_type: tx.responseType,
+    client_id: tx.clientId,
+    redirect_uri: tx.redirectUri,
+    scope: tx.scope,
+    state: tx.state,
+    nonce: tx.nonce || undefined,
+    code_challenge: tx.codeChallenge,
+    code_challenge_method: tx.codeChallengeMethod,
+    prompt: nextPrompt || undefined,
+    max_age: tx.maxAge !== null && tx.maxAge !== undefined ? String(tx.maxAge) : undefined,
+    ui_locales: tx.uiLocales || undefined
+  })}`);
+});
+
+app.post('/oauth/par', authRateLimit, noStore, async (req, res) => {
+  const {
+    clientId,
+    clientSecret,
+    clientAssertionType,
+    clientAssertion
+  } = parseClientCredentials(req);
+  if (!clientId) {
+    return res.status(401).json({
+      error: 'invalid_client',
+      error_description: 'client authentication required'
+    });
+  }
+  if (clientAssertionType || clientAssertion) {
+    return res.status(401).json({
+      error: 'invalid_client',
+      error_description: 'client_assertion is not supported yet'
+    });
+  }
+
+  const client = await getOidcClient(clientId);
+  if (!client || !verifyClientSecret(client, clientSecret)) {
+    return res.status(401).json({
+      error: 'invalid_client',
+      error_description: 'client authentication failed'
+    });
+  }
+
+  const {
+    response_type,
+    redirect_uri,
+    scope,
+    state,
+    nonce,
+    code_challenge,
+    code_challenge_method,
+    prompt,
+    max_age,
+    ui_locales,
+    claims
+  } = req.body || {};
+
+  const { requestUri, expiresIn } = await createPushedAuthorizationRequest({
+    clientId,
+    params: {
+      client_id: clientId,
+      response_type,
+      redirect_uri,
+      scope,
+      state,
+      nonce,
+      code_challenge,
+      code_challenge_method,
+      prompt,
+      max_age,
+      ui_locales,
+      claims
+    }
+  });
+
+  return res.status(201).json({
+    request_uri: requestUri,
+    expires_in: expiresIn
+  });
+});
+
+app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
+  const requestUri = req.query.request_uri ? String(req.query.request_uri) : null;
+  const queryClientId = String(req.query.client_id || '');
+  let parParams = {};
+  if (requestUri) {
+    if (!queryClientId) {
+      return oauthErrorResponse({
+        res,
+        error: 'invalid_request',
+        description: 'client_id is required with request_uri'
+      });
+    }
+    const parRecord = await consumePushedAuthorizationRequest({
+      requestUri,
+      clientId: queryClientId
+    });
+    if (!parRecord) {
+      return oauthErrorResponse({
+        res,
+        error: 'invalid_request_uri',
+        description: 'request_uri is invalid or expired'
+      });
+    }
+    parParams = parRecord.params || {};
+  }
+
+  const responseType = String(req.query.response_type || parParams.response_type || 'code');
+  const clientId = String(req.query.client_id || parParams.client_id || '');
+  const redirectUri = String(req.query.redirect_uri || parParams.redirect_uri || '');
+  const requestedScope = normalizeScope(req.query.scope || parParams.scope || '');
+  const state = String(req.query.state || parParams.state || '');
+  const nonce = String(req.query.nonce || parParams.nonce || '');
+  const codeChallenge = String(req.query.code_challenge || parParams.code_challenge || '');
+  const codeChallengeMethod = String(req.query.code_challenge_method || parParams.code_challenge_method || '');
+  const prompt = String(req.query.prompt || parParams.prompt || '');
+  const maxAgeSource = req.query.max_age ?? parParams.max_age;
+  const maxAge = maxAgeSource !== undefined ? parsePositiveInt(maxAgeSource) : null;
+  const uiLocales = req.query.ui_locales ? String(req.query.ui_locales) : (parParams.ui_locales ? String(parParams.ui_locales) : null);
+  const claims = req.query.claims ? String(req.query.claims) : (parParams.claims ? String(parParams.claims) : null);
+
+  const txCookie = req.signedCookies.oidc_tx;
+  const tx = unsealState(txCookie, COOKIE_SIGNING_SECRET);
+  const currentTx = tx && Date.now() - tx.createdAt <= authCookieMaxAgeMs ? tx : null;
+
+  const finalClientId = clientId || currentTx?.clientId || '';
+  const finalRedirectUri = redirectUri || currentTx?.redirectUri || '';
+  const finalScope = requestedScope || currentTx?.scope || '';
+  const finalState = state || currentTx?.state || '';
+  const finalNonce = nonce || currentTx?.nonce || '';
+  const finalCodeChallenge = codeChallenge || currentTx?.codeChallenge || '';
+  const finalChallengeMethod = codeChallengeMethod || currentTx?.codeChallengeMethod || '';
+  const finalResponseType = responseType || currentTx?.responseType || 'code';
+  const finalPrompt = prompt || currentTx?.prompt || '';
+  const finalMaxAge = maxAge !== null ? maxAge : (currentTx?.maxAge ?? null);
+  const finalUiLocales = uiLocales || currentTx?.uiLocales || null;
+  const finalClaims = claims || currentTx?.claims || null;
+  const promptValues = finalPrompt.split(/\s+/).filter(Boolean);
+  const promptHasNone = promptValues.includes('none');
+  const promptHasLogin = promptValues.includes('login');
+  const promptHasConsent = promptValues.includes('consent');
+  const allowedPromptValues = new Set(['none', 'login', 'consent']);
+  if (maxAgeSource !== undefined && maxAge === null) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'max_age must be a non-negative integer'
+    });
+  }
+
+  const client = await getOidcClient(finalClientId);
+  if (!client) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_client',
+      description: 'Unknown client_id'
+    });
+  }
+
+  if (!finalRedirectUri || !client.redirectUris.includes(finalRedirectUri)) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'redirect_uri is invalid',
+      redirectUri: client.redirectUris[0] || null,
+      state: finalState || null
+    });
+  }
+
+  if (finalResponseType !== 'code') {
+    return oauthErrorResponse({
+      res,
+      error: 'unsupported_response_type',
+      description: 'Only response_type=code is supported',
+      redirectUri: finalRedirectUri,
+      state: finalState || null
+    });
+  }
+
+  if (!finalState) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'state is required',
+      redirectUri: finalRedirectUri
+    });
+  }
+
+  if (finalPrompt && promptHasNone && promptValues.length > 1) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'prompt=none cannot be combined with other prompt values',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+  if (promptValues.some((value) => !allowedPromptValues.has(value))) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'Unsupported prompt value',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+
+  if (finalClaims) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'claims parameter is not supported',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+
+  if (!finalCodeChallenge || finalChallengeMethod !== 'S256') {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'PKCE with code_challenge_method=S256 is required',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+
+  const scopes = parseScope(finalScope);
+  if (!scopes.length) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_scope',
+      description: 'scope is required',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+
+  if (!scopes.every((scope) => client.allowedScopes.includes(scope))) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_scope',
+      description: 'One or more requested scopes are not allowed',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+
+  if (scopes.includes('openid') && !finalNonce) {
+    return oauthErrorResponse({
+      res,
+      error: 'invalid_request',
+      description: 'nonce is required when requesting openid scope',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+
+  let session = await getSession(req.signedCookies.sid);
+  const loginAgeExceeded = Boolean(
+    session?.authenticatedAt &&
+    finalMaxAge !== null &&
+    finalMaxAge >= 0 &&
+    ((Date.now() - Number(session.authenticatedAt || 0)) / 1000) > finalMaxAge
+  );
+  const loginPromptSatisfied = Boolean(
+    promptHasLogin &&
+    session?.authenticatedAt &&
+    currentTx?.createdAt &&
+    Number(session.authenticatedAt) >= Number(currentTx.createdAt)
+  );
+  const requiresLogin = !session?.user?.sub || loginAgeExceeded || (promptHasLogin && !loginPromptSatisfied);
+
+  if (requiresLogin) {
+    if (promptHasNone) {
+      return oauthErrorResponse({
+        res,
+        error: 'login_required',
+        description: 'User authentication is required',
+        redirectUri: finalRedirectUri,
+        state: finalState
+      });
+    }
+
+    if (session?.user?.sub && loginAgeExceeded) {
+      await deleteSession(req.signedCookies.sid);
+      res.clearCookie('sid', cookieOptions(0));
+      res.clearCookie('csrf_token', {
+        httpOnly: false,
+        secure: isProduction,
+        sameSite: 'lax',
+        path: '/'
+      });
+      session = null;
+    }
+
+    const txState = sealState({
+      responseType: finalResponseType,
+      clientId: finalClientId,
+      redirectUri: finalRedirectUri,
+      scope: finalScope,
+      state: finalState,
+      nonce: finalNonce || null,
+      codeChallenge: finalCodeChallenge,
+      codeChallengeMethod: finalChallengeMethod,
+      prompt: finalPrompt,
+      maxAge: finalMaxAge,
+      uiLocales: finalUiLocales,
+      claims: finalClaims,
+      createdAt: Date.now()
+    }, COOKIE_SIGNING_SECRET);
+    res.cookie('oidc_tx', txState, cookieOptions(authCookieMaxAgeMs));
+    return res.redirect('/oauth/login');
+  }
+
+  if (session.user.status === 'pending') {
+    return oauthErrorResponse({
+      res,
+      error: 'access_denied',
+      description: 'User account is pending approval',
+      redirectUri: finalRedirectUri,
+      state: finalState
+    });
+  }
+
+  const requireConsent = promptHasConsent || !(await hasOidcConsent({
+    userSub: session.user.sub,
+    clientId: finalClientId,
+    requestedScopes: scopes
+  }));
+  if (requireConsent) {
+    if (promptHasNone) {
+      return oauthErrorResponse({
+        res,
+        error: 'consent_required',
+        description: 'User consent is required',
+        redirectUri: finalRedirectUri,
+        state: finalState
+      });
+    }
+
+    const consentTxState = sealState({
+      responseType: finalResponseType,
+      clientId: finalClientId,
+      redirectUri: finalRedirectUri,
+      scope: finalScope,
+      state: finalState,
+      nonce: finalNonce || null,
+      codeChallenge: finalCodeChallenge,
+      codeChallengeMethod: finalChallengeMethod,
+      prompt: finalPrompt,
+      maxAge: finalMaxAge,
+      uiLocales: finalUiLocales,
+      claims: finalClaims,
+      createdAt: currentTx?.createdAt || Date.now()
+    }, COOKIE_SIGNING_SECRET);
+    res.cookie('oidc_tx', consentTxState, cookieOptions(authCookieMaxAgeMs));
+    return res.redirect('/oauth/consent');
+  }
+
+  const { code } = await issueAuthorizationCode({
+    user: session.user,
+    clientId: finalClientId,
+    redirectUri: finalRedirectUri,
+    scope: finalScope,
+    nonce: finalNonce || null,
+    codeChallenge: finalCodeChallenge,
+    codeChallengeMethod: finalChallengeMethod,
+    authTime: Math.floor(Number(session.authenticatedAt || Date.now()) / 1000),
+    amr: Array.isArray(session.amr) ? session.amr : ['pwd'],
+    acr: session.acr || 'urn:doctorsapp:acr:pwd'
+  });
+
+  res.clearCookie('oidc_tx', cookieOptions(0));
+  const redirect = new URL(finalRedirectUri);
+  redirect.searchParams.set('code', code);
+  redirect.searchParams.set('state', finalState);
+  return res.redirect(redirect.toString());
+});
+
+app.post('/oauth/token', authRateLimit, noStore, async (req, res) => {
+  try {
+    const grantType = String(req.body?.grant_type || '');
+    const {
+      clientId,
+      clientSecret,
+      clientAssertionType,
+      clientAssertion
+    } = parseClientCredentials(req);
+
+    if (!clientId) {
+      return res.status(401).json({
+        error: 'invalid_client',
+        error_description: 'client_id is required'
+      });
+    }
+    if (clientAssertionType || clientAssertion) {
+      return res.status(401).json({
+        error: 'invalid_client',
+        error_description: 'client_assertion is not supported yet'
+      });
+    }
+
+    const client = await getOidcClient(clientId);
+    if (!client || !verifyClientSecret(client, clientSecret)) {
+      res.set('WWW-Authenticate', 'Basic realm="oauth2/token"');
+      return res.status(401).json({
+        error: 'invalid_client',
+        error_description: 'Client authentication failed'
+      });
+    }
+
+    if (grantType === 'authorization_code') {
+      const code = String(req.body?.code || '');
+      const redirectUri = String(req.body?.redirect_uri || '');
+      const codeVerifier = String(req.body?.code_verifier || '');
+      if (!code || !redirectUri || !codeVerifier) {
+        return res.status(400).json({
+          error: 'invalid_request',
+          error_description: 'code, redirect_uri, and code_verifier are required'
+        });
+      }
+
+      const tokenSet = await exchangeAuthorizationCodeForTokens({
+        code,
+        clientId,
+        redirectUri,
+        codeVerifier,
+        issuer: oidcIssuer
+      });
+      return res.json(tokenSet);
+    }
+
+    if (grantType === 'refresh_token') {
+      const refreshToken = String(req.body?.refresh_token || '');
+      if (!refreshToken) {
+        return res.status(400).json({
+          error: 'invalid_request',
+          error_description: 'refresh_token is required'
+        });
+      }
+
+      const tokenSet = await exchangeRefreshToken({
+        refreshToken,
+        clientId,
+        issuer: oidcIssuer
+      });
+      return res.json(tokenSet);
+    }
+
+    return res.status(400).json({
+      error: 'unsupported_grant_type',
+      error_description: 'Supported grants: authorization_code, refresh_token'
+    });
+  } catch (error) {
+    return res.status(400).json({
+      error: 'invalid_grant',
+      error_description: error.message
+    });
+  }
+});
+
+app.get('/oauth/userinfo', noStore, async (req, res) => {
+  const authorization = req.get('authorization') || '';
+  if (!authorization.startsWith('Bearer ')) {
+    res.set('WWW-Authenticate', 'Bearer realm="userinfo"');
+    return res.status(401).json({ error: 'invalid_token' });
+  }
+
+  const accessToken = authorization.slice('Bearer '.length).trim();
+  const userInfo = await resolveUserInfo(accessToken);
+  if (!userInfo) {
+    res.set('WWW-Authenticate', 'Bearer error="invalid_token"');
+    return res.status(401).json({ error: 'invalid_token' });
+  }
+
+  return res.json(userInfo);
+});
+
+app.post('/oauth/introspect', authRateLimit, noStore, async (req, res) => {
+  const {
+    clientId,
+    clientSecret,
+    clientAssertionType,
+    clientAssertion
+  } = parseClientCredentials(req);
+  if (!clientId) {
+    return res.status(401).json({ error: 'invalid_client' });
+  }
+  if (clientAssertionType || clientAssertion) {
+    return res.status(401).json({ error: 'invalid_client' });
+  }
+
+  const client = await getOidcClient(clientId);
+  if (!client || !client.confidential || !verifyClientSecret(client, clientSecret)) {
+    return res.status(401).json({ error: 'invalid_client' });
+  }
+
+  const token = String(req.body?.token || '');
+  if (!token) {
+    return res.status(400).json({ error: 'invalid_request' });
+  }
+
+  const payload = await introspectTokenValue(token);
+  if (payload.active && payload.client_id !== clientId) {
+    return res.json({ active: false });
+  }
+
+  return res.json(payload);
+});
+
+app.post('/oauth/revoke', authRateLimit, noStore, async (req, res) => {
+  const {
+    clientId,
+    clientSecret,
+    clientAssertionType,
+    clientAssertion
+  } = parseClientCredentials(req);
+  if (!clientId) {
+    return res.status(401).json({ error: 'invalid_client' });
+  }
+  if (clientAssertionType || clientAssertion) {
+    return res.status(401).json({ error: 'invalid_client' });
+  }
+
+  const client = await getOidcClient(clientId);
+  if (!client || !client.confidential || !verifyClientSecret(client, clientSecret)) {
+    res.set('WWW-Authenticate', 'Basic realm="oauth2/revoke"');
+    return res.status(401).json({ error: 'invalid_client' });
+  }
+
+  const token = String(req.body?.token || '');
+  const tokenTypeHint = req.body?.token_type_hint ? String(req.body.token_type_hint) : null;
+  if (token) {
+    const payload = await introspectTokenValue(token);
+    if (payload.active && payload.client_id === clientId) {
+      await revokeTokenByValue(token, tokenTypeHint);
+    }
+  }
+
+  return res.status(200).send();
+});
+
+app.get('/oauth/logout', noStore, async (req, res) => {
+  const postLogoutRedirectUri = req.query.post_logout_redirect_uri
+    ? String(req.query.post_logout_redirect_uri)
+    : null;
+  const state = req.query.state ? String(req.query.state) : null;
+
+  if (req.signedCookies.sid) {
+    await deleteSession(req.signedCookies.sid);
+  }
+  res.clearCookie('sid', cookieOptions(0));
+  res.clearCookie('csrf_token', {
+    httpOnly: false,
+    secure: isProduction,
+    sameSite: 'lax',
+    path: '/'
+  });
+
+  if (postLogoutRedirectUri) {
+    if (!(await isAllowedPostLogoutRedirect(postLogoutRedirectUri))) {
+      return res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'post_logout_redirect_uri is not allowed'
+      });
+    }
+    const redirect = new URL(postLogoutRedirectUri);
+    if (state) {
+      redirect.searchParams.set('state', state);
+    }
+    return res.redirect(redirect.toString());
+  }
+  return res.status(204).send();
+});
+
+app.get('/auth/oidc/login', authRateLimit, noStore, async (req, res) => {
+  try {
+    const loginHint = req.query.login_hint ? String(req.query.login_hint).trim() : '';
+    const authorizeUrl = await buildDashboardAuthorizeUrl(req, loginHint);
+    return res.redirect(authorizeUrl);
+  } catch (error) {
+    return res.status(500).send(error.message || 'OIDC login init failed');
+  }
+});
+
+app.post('/auth/oidc/login/password', authRateLimit, noStore, requireTrustedOrigin, async (req, res) => {
+  const login = String(req.body?.login || '').trim();
+  const password = String(req.body?.password || '');
+  if (!login || !password) {
+    return res.status(400).send('Email/username and password are required');
+  }
+
+  const { principal, authFailure } = await resolvePrincipalFromLogin(login, password);
+  if (!principal) {
+    if (authFailure?.reason === 'locked') {
+      return res.status(429).send('Account temporarily locked');
+    }
+    return res.status(401).send('Invalid credentials');
+  }
+  if (principal.status === 'pending') {
+    return res.status(403).send('Account approval is pending');
+  }
+
+  if (req.signedCookies.sid) {
+    await deleteSession(req.signedCookies.sid);
+  }
+
+  const user = { ...principal, sub: principal.id };
+  const { id: sessionId, csrfToken } = await createSession({
+    user,
+    authType: 'local_user',
+    authenticatedAt: Date.now(),
+    amr: ['pwd'],
+    acr: 'urn:doctorsapp:acr:pwd'
+  }, {
+    ip: req.ip,
+    userAgent: req.get('user-agent') || null
+  });
+  setSessionCookies(res, sessionId, csrfToken);
+
+  try {
+    const authorizeUrl = await buildDashboardAuthorizeUrl(req, login.includes('@') ? login : '');
+    return res.status(200).json({ authorizeUrl });
+  } catch (error) {
+    return res.status(500).send(error.message || 'OIDC login init failed');
+  }
+});
+
+app.get('/auth/oidc/callback', authRateLimit, noStore, async (req, res) => {
+  const { code, state, error, error_description: errorDescription } = req.query;
+  if (error) {
+    return res.status(400).send(`OIDC login failed: ${error}${errorDescription ? ` (${errorDescription})` : ''}`);
+  }
+  if (!code || !state) {
+    return res.status(400).send('Missing code or state');
+  }
+
+  const txState = unsealState(String(state), COOKIE_SIGNING_SECRET);
+  if (!txState || Date.now() - txState.createdAt > authCookieMaxAgeMs) {
+    return res.status(400).send('Invalid or expired OIDC login transaction');
+  }
+
+  try {
+    const tokenSet = await exchangeAuthorizationCodeForTokens({
+      code: String(code),
+      clientId: oidcDefaultClientId,
+      redirectUri: txState.callbackUri || `${resolveRequestOrigin(req)}${oidcDashboardCallbackPath}`,
+      codeVerifier: txState.verifier,
+      issuer: oidcIssuer
+    });
+
+    const userInfo = await resolveUserInfo(tokenSet.access_token);
+    if (!userInfo?.sub) {
+      return res.status(401).send('Unable to resolve user profile');
+    }
+
+    const user = {
+      sub: userInfo.sub,
+      id: userInfo.sub,
+      role: userInfo.role || 'user',
+      status: userInfo.status || 'approved',
+      name: userInfo.name || 'User',
+      email: userInfo.email || null
+    };
+
+    if (req.signedCookies.sid) {
+      await deleteSession(req.signedCookies.sid);
+    }
+
+    const { id: sessionId, csrfToken } = await createSession({
+      user,
+      authType: 'local_oidc',
+      accessToken: tokenSet.access_token,
+      refreshToken: tokenSet.refresh_token || null,
+      tokenType: tokenSet.token_type || 'Bearer',
+      expiresIn: tokenSet.expires_in || null,
+      authenticatedAt: Date.now(),
+      amr: ['pwd'],
+      acr: 'urn:doctorsapp:acr:pwd'
+    }, {
+      ip: req.ip,
+      userAgent: req.get('user-agent') || null
+    });
+
+    setSessionCookies(res, sessionId, csrfToken);
+    return res.redirect(CLIENT_URL);
+  } catch (callbackError) {
+    logSecurityEvent('oidc_dashboard_login_failed', {
+      error: callbackError.message,
+      ip: req.ip
+    });
+    return res.status(401).send('OIDC login callback failed');
+  }
+});
+
+app.post('/oauth/register', authRateLimit, noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, async (req, res) => {
+  const {
+    client_id: clientId,
+    client_secret: clientSecret,
+    redirect_uris: redirectUris,
+    scope,
+    confidential = false
+  } = req.body || {};
+
+  const normalizedClientId = String(clientId || '').trim();
+  if (!normalizedClientId || !Array.isArray(redirectUris) || !redirectUris.length) {
+    return res.status(400).json({
+      error: 'client_id and redirect_uris are required'
+    });
+  }
+
+  const record = await upsertOidcClient({
+    clientId: normalizedClientId,
+    clientSecret: clientSecret ? String(clientSecret) : null,
+    redirectUris,
+    allowedScopes: parseScope(scope || OIDC_ALLOWED_SCOPES),
+    confidential: Boolean(confidential)
+  });
+
+  return res.status(201).json(record);
+});
+
+app.get('/oauth/clients', noStore, requireAuth, requireRole('admin'), async (_req, res) => {
+  return res.json({ clients: await listOidcClients() });
+});
+
+app.post('/oauth/clients/:clientId/rotate-secret', authRateLimit, noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, async (req, res) => {
+  const newSecret = randomToken(32);
+  const updated = await rotateOidcClientSecret(req.params.clientId, newSecret);
+  if (!updated) {
+    return res.status(404).json({ error: 'Client not found' });
+  }
+  return res.status(200).json({
+    ...updated,
+    clientSecret: newSecret
+  });
+});
+
+app.post('/oauth/clients/:clientId/revoke', authRateLimit, noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, async (req, res) => {
+  const deleted = await deleteOidcClient(req.params.clientId);
+  if (!deleted) {
+    return res.status(404).json({ error: 'Client not found' });
+  }
+  return res.status(204).send();
+});
+
 app.post('/auth/admin/login', authRateLimit, noStore, requireTrustedOrigin, async (req, res) => {
   const { username, password } = req.body || {};
-  const admin = await verifyAdminCredentials({ username, password });
+  const result = await verifyAdminCredentialsDetailed({ username, password });
+  const admin = result.user;
   if (!admin) {
+    if (result.reason === 'locked') {
+      return res.status(429).send('Admin account temporarily locked due to failed attempts');
+    }
     logSecurityEvent('admin_login_failed', {
       ip: req.ip,
       userAgent: req.get('user-agent') || null
@@ -354,11 +1590,18 @@ app.post('/auth/admin/login', authRateLimit, noStore, requireTrustedOrigin, asyn
     return res.status(401).send('Invalid admin credentials');
   }
 
+  if (req.signedCookies.sid) {
+    await deleteSession(req.signedCookies.sid);
+  }
+
   const user = { ...admin, sub: admin.id };
 
   const { id: sessionId, csrfToken } = await createSession({
     user,
-    authType: 'local_admin'
+    authType: 'local_admin',
+    authenticatedAt: Date.now(),
+    amr: ['pwd'],
+    acr: 'urn:doctorsapp:acr:pwd'
   }, {
     ip: req.ip,
     userAgent: req.get('user-agent') || null
@@ -380,7 +1623,7 @@ app.post('/auth/user/check-email', authRateLimit, noStore, requireTrustedOrigin,
   if (!normalizedEmail) {
     return res.status(400).send('email is required');
   }
-  const available = !isEmailInUse(normalizedEmail);
+  const available = !(await isEmailInUseAsync(normalizedEmail));
   return res.status(200).json({ available });
 });
 
@@ -454,7 +1697,10 @@ app.post('/auth/user/signup', authRateLimit, noStore, requireTrustedOrigin, asyn
 
     const { id: sessionId, csrfToken } = await createSession({
       user: sessionUser,
-      authType: 'local_user'
+      authType: 'local_user',
+      authenticatedAt: Date.now(),
+      amr: ['pwd'],
+      acr: 'urn:doctorsapp:acr:pwd'
     }, {
       ip: req.ip,
       userAgent: req.get('user-agent') || null
@@ -578,7 +1824,11 @@ app.post('/auth/user/login', authRateLimit, noStore, requireTrustedOrigin, async
       approvedAt: new Date().toISOString()
     };
   } else {
-    validUser = await verifyUserCredentials({ email, password });
+    const result = await verifyUserCredentialsDetailed({ email, password });
+    validUser = result.user;
+    if (!validUser && result.reason === 'locked') {
+      return res.status(429).send('Account temporarily locked due to failed attempts');
+    }
   }
 
   if (!validUser) {
@@ -610,9 +1860,16 @@ app.post('/auth/user/login', authRateLimit, noStore, requireTrustedOrigin, async
     sub: validUser.id
   };
 
+  if (req.signedCookies.sid) {
+    await deleteSession(req.signedCookies.sid);
+  }
+
   const { id: sessionId, csrfToken } = await createSession({
     user,
-    authType: 'local_user'
+    authType: 'local_user',
+    authenticatedAt: Date.now(),
+    amr: ['pwd'],
+    acr: 'urn:doctorsapp:acr:pwd'
   }, {
     ip: req.ip,
     userAgent: req.get('user-agent') || null
@@ -627,6 +1884,10 @@ app.post('/auth/user/login', authRateLimit, noStore, requireTrustedOrigin, async
   });
 
   return res.status(200).json({ authenticated: true, user });
+});
+
+app.get('/auth/user/login', noStore, (_req, res) => {
+  return res.redirect('/auth/oidc/login');
 });
 
 app.post('/auth/face/handoff/init', authRateLimit, noStore, requireTrustedOrigin, async (req, res) => {
@@ -845,7 +2106,10 @@ app.post('/auth/face/handoff/:sessionId/complete', authRateLimit, noStore, requi
 
     const { id: browserSessionId, csrfToken } = await createSession({
       user,
-      authType: 'local_user'
+      authType: 'local_user',
+      authenticatedAt: Date.now(),
+      amr: ['pwd'],
+      acr: 'urn:doctorsapp:acr:pwd'
     }, {
       ip: req.ip,
       userAgent: req.get('user-agent') || null
@@ -959,7 +2223,10 @@ if (oauthEnabled) {
         tokenType: tokens.token_type,
         expiresIn: tokens.expires_in,
         idTokenClaims,
-        authType: 'oauth'
+        authType: 'oauth',
+        authenticatedAt: Date.now(),
+        amr: idTokenClaims.amr || ['federated'],
+        acr: idTokenClaims.acr || 'urn:doctorsapp:acr:federated'
       }, {
         ip: req.ip,
         userAgent: req.get('user-agent') || null
@@ -1071,14 +2338,17 @@ app.get('/auth/me', noStore, async (req, res, next) => {
   }
 });
 
-app.post('/auth/logout', noStore, requireAuth, requireTrustedOrigin, requireCsrf, async (req, res, next) => {
+app.post('/auth/logout', noStore, requireTrustedOrigin, async (req, res, next) => {
   try {
-    if (req.session.authType === 'oauth' && OAUTH_REVOCATION_ENDPOINT) {
+    const sessionId = req.signedCookies.sid || null;
+    const session = sessionId ? await getSession(sessionId) : null;
+
+    if (session?.authType === 'oauth' && OAUTH_REVOCATION_ENDPOINT) {
       const revokeTasks = [];
-      if (req.session.refreshToken) {
+      if (session.refreshToken) {
         revokeTasks.push(
           revokeToken({
-            token: req.session.refreshToken,
+            token: session.refreshToken,
             revocationEndpoint: OAUTH_REVOCATION_ENDPOINT,
             clientId: OAUTH_CLIENT_ID,
             clientSecret: OAUTH_CLIENT_SECRET,
@@ -1086,10 +2356,10 @@ app.post('/auth/logout', noStore, requireAuth, requireTrustedOrigin, requireCsrf
           })
         );
       }
-      if (req.session.accessToken) {
+      if (session.accessToken) {
         revokeTasks.push(
           revokeToken({
-            token: req.session.accessToken,
+            token: session.accessToken,
             revocationEndpoint: OAUTH_REVOCATION_ENDPOINT,
             clientId: OAUTH_CLIENT_ID,
             clientSecret: OAUTH_CLIENT_SECRET,
@@ -1101,7 +2371,9 @@ app.post('/auth/logout', noStore, requireAuth, requireTrustedOrigin, requireCsrf
       await Promise.allSettled(revokeTasks);
     }
 
-    await deleteSession(req.sessionId);
+    if (sessionId) {
+      await deleteSession(sessionId);
+    }
     res.clearCookie('sid', cookieOptions(0));
     res.clearCookie('csrf_token', {
       httpOnly: false,
@@ -1122,12 +2394,14 @@ app.get('/api/protected', noStore, requireAuth, (req, res) => {
   });
 });
 
-app.get('/api/admin/dashboard', noStore, requireAuth, requireRole('admin'), (_req, res) => {
+app.get('/api/admin/dashboard', noStore, requireAuth, requireRole('admin'), async (_req, res) => {
+  const users = await listUsers();
+  const pendingApprovals = await countPendingUsers();
   return res.json({
     title: 'Admin Dashboard',
     stats: {
-      totalUsers: listUsers().length,
-      pendingApprovals: countPendingUsers(),
+      totalUsers: users.length,
+      pendingApprovals,
       pendingApiAccessRequests: getPendingRequestCount(),
       systemHealth: 'healthy',
       activeAlerts: 0
@@ -1135,12 +2409,12 @@ app.get('/api/admin/dashboard', noStore, requireAuth, requireRole('admin'), (_re
   });
 });
 
-app.get('/api/admin/users', noStore, requireAuth, requireRole('admin'), (_req, res) => {
-  return res.json({ users: listUsers() });
+app.get('/api/admin/users', noStore, requireAuth, requireRole('admin'), async (_req, res) => {
+  return res.json({ users: await listUsers() });
 });
 
-app.post('/api/admin/users/:userId/approve', noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, (req, res) => {
-  const approvedUser = approveUserById(req.params.userId);
+app.post('/api/admin/users/:userId/approve', noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, async (req, res) => {
+  const approvedUser = await approveUserById(req.params.userId);
   if (!approvedUser) {
     return res.status(404).send('User not found');
   }
@@ -1153,8 +2427,8 @@ app.post('/api/admin/users/:userId/approve', noStore, requireAuth, requireRole('
   return res.status(200).json({ user: approvedUser });
 });
 
-app.post('/api/admin/users/:userId/delete', noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, (req, res) => {
-  const deletedUser = deleteUserById(req.params.userId);
+app.post('/api/admin/users/:userId/delete', noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, async (req, res) => {
+  const deletedUser = await deleteUserById(req.params.userId);
   if (!deletedUser) {
     return res.status(404).send('User not found');
   }
@@ -1275,8 +2549,8 @@ app.post('/api/admin/docs/requests/:requestId/reject', noStore, requireAuth, req
   return res.status(200).json({ request: resolved });
 });
 
-app.get('/api/admin/docs/users-access', noStore, requireAuth, requireRole('admin'), (_req, res) => {
-  const usersById = new Map(listUsers().map((user) => [user.id, user]));
+app.get('/api/admin/docs/users-access', noStore, requireAuth, requireRole('admin'), async (_req, res) => {
+  const usersById = new Map((await listUsers()).map((user) => [user.id, user]));
   const profiles = listUserAccessProfiles().map((profile) => ({
     ...profile,
     user: usersById.get(profile.userSub) || null
@@ -1285,13 +2559,13 @@ app.get('/api/admin/docs/users-access', noStore, requireAuth, requireRole('admin
   return res.status(200).json({ profiles });
 });
 
-app.get('/api/admin/docs/users-access/:userSub', noStore, requireAuth, requireRole('admin'), (req, res) => {
+app.get('/api/admin/docs/users-access/:userSub', noStore, requireAuth, requireRole('admin'), async (req, res) => {
   const profile = getUserAccessProfile(req.params.userSub);
   if (!profile) {
     return res.status(404).send('User access profile not found');
   }
 
-  const user = listUsers().find((item) => item.id === req.params.userSub) || null;
+  const user = (await listUsers()).find((item) => item.id === req.params.userSub) || null;
   return res.status(200).json({ profile: { ...profile, user } });
 });
 

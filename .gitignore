@@ -6,3 +6,5 @@ package-lock.json
 *.log
 .DS_Store
 server/data/app-db.json
+data/
+server/data/

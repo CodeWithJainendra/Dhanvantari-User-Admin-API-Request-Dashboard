@@ -323,17 +323,20 @@ function App() {
   async function onUserLogin(event) {
     event.preventDefault();
     clearAlerts();
-
     try {
-      const response = await apiFetch('/auth/user/login', {
+      const response = await apiFetch('/auth/oidc/login/password', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(userForm)
+        body: JSON.stringify({
+          login: String(userForm.email || '').trim(),
+          password: String(userForm.password || '')
+        })
       });
       const data = await response.json();
-      setMe(data.user);
-      setMessage('Signed in successfully.');
-      navigate('/dashboard');
+      if (!data?.authorizeUrl) {
+        throw new Error('OIDC authorize URL missing');
+      }
+      window.location.assign(data.authorizeUrl);
     } catch (err) {
       setError(err.message);
     }

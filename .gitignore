@@ -1,0 +1,8 @@
+node_modules/
+.env
+.runtime/
+dist/
+package-lock.json
+*.log
+.DS_Store
+server/data/app-db.json

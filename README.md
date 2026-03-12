@@ -10,7 +10,7 @@ This project now supports two dashboards:
 ### Local auth (default)
 - DB-seeded admin login on first run (defaults from `.env`):
   - Username: `Admin`
-  - Password: `Admin`
+  - Password: value from `ADMIN_DEFAULT_PASSWORD`
 - User signup fields:
   - name
   - email
@@ -19,7 +19,7 @@ This project now supports two dashboards:
   - password
   - Aadhaar OTP verification (required before signup submit)
 - User login with email + password.
-- **Demo Access**: Use `Demo` as email and `Demo` as password for instant dashboard access (bypass).
+- Demo bypass login is disabled by default (`ALLOW_DEMO_LOGIN=false`).
 
 ### Optional OAuth (as a client/RP)
 OAuth endpoints are still available if configured:
@@ -73,6 +73,13 @@ Important validation enforced:
   - `DB_MODE=postgres` (via `DATABASE_URL`)
 - Structured security audit logs
 - Optional JWKS-based ID token validation for OAuth sessions
+- Encrypted + authenticated state tokens (`AES-256-GCM`)
+- OIDC dashboard flow uses PAR (`request_uri`) to avoid exposing full auth params in browser URL
+- `private_key_jwt` client authentication support for `/oauth/token`, `/oauth/par`, `/oauth/introspect`, `/oauth/revoke`
+- JARM response modes support: `query.jwt`, `form_post.jwt` (signed authorization response JWT)
+- DPoP-bound and mTLS-thumbprint-bound access token support (`cnf` binding)
+- `response_mode=form_post` support to reduce callback query leakage in browser history/logs
+- Strict mode support: mandatory DPoP (+ nonce), header-based mTLS disabled by default, confidential clients can be forced to `private_key_jwt` only
 
 ## API endpoints for dashboards
 
@@ -153,6 +160,7 @@ Run from project root:
 ```
 
 What this command does automatically:
+- if `server/.env` is missing, generates secure defaults (cookie secret, face callback secret, admin password)
 - installs server and client dependencies
 - ensures PostgreSQL 16 is available/running (Homebrew path)
 - creates DB `doctorsapp_oauth` if missing
@@ -160,6 +168,21 @@ What this command does automatically:
 - imports `data/app-db.json` (if present)
 - starts backend and client on localhost
 - opens browser automatically to OAuth login/authorize screen
+
+## Package-style installer (npm-like)
+
+You can scaffold this OAuth project into any folder with one command:
+
+```bash
+npm install -g .
+create-doctorsapp-oauth ./my-oauth-app --start
+```
+
+What this command does:
+- copies project starter files into target folder
+- auto-generates `server/.env` with strong secrets and random admin password
+- installs dependencies for `server` and `client`
+- optionally starts stack (`--start`) and opens login flow
 
 Full clean recreate:
 
@@ -178,6 +201,8 @@ Stop local stack:
 ## Production notes
 
 - Change default seeded admin credentials immediately.
+- Keep `ALLOW_DEMO_LOGIN=false` in production.
+- Keep `STRICT_SESSION_BINDING=true`.
 - Set `OIDC_ISSUER` to your public HTTPS backend URL.
 - For PostgreSQL mode, run `npm run db:migrate` during deployment and before app startup.
 - If migrating from file DB, run `npm run db:import-file` once after migrations (`DB_IMPORT_SOURCE` can override source path).

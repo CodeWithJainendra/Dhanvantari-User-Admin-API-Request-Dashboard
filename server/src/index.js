@@ -4,6 +4,13 @@ import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
+import crypto from 'node:crypto';
+import {
+  calculateJwkThumbprint,
+  createLocalJWKSet,
+  decodeProtectedHeader,
+  jwtVerify
+} from 'jose';
 import {
   createPkcePair,
   randomToken,
@@ -27,12 +34,14 @@ import {
   parseScope,
   resolveUserInfo,
   revokeTokenByValue,
-  rotateOidcSigningKeyNow
+  rotateOidcSigningKeyNow,
+  issueAuthorizationResponseJwt
 } from './oidcProvider.js';
 import {
   consumePushedAuthorizationRequest,
   createPushedAuthorizationRequest,
   deleteOidcClient,
+  getAccessToken,
   getOidcClient,
   hasOidcConsent,
   listOidcClients,
@@ -116,9 +125,20 @@ const {
   OIDC_REDIRECT_URIS = '',
   OIDC_ALLOWED_SCOPES = 'openid profile email',
   OIDC_CLIENT_CONFIDENTIAL = 'false',
+  OIDC_CLIENT_ASSERTION_JWKS_JSON = '',
+  OIDC_CLIENT_ASSERTION_PUBLIC_JWK = '',
   OIDC_SIGNING_KEY_ROTATE_INTERVAL_HOURS = '720',
+  OIDC_ENABLE_JARM = 'true',
+  OIDC_ENABLE_DPOP = 'true',
+  OIDC_ENABLE_MTLS_BOUND = 'true',
+  OIDC_REQUIRE_DPOP = 'true',
+  OIDC_DISABLE_HEADER_MTLS = 'true',
+  OIDC_REQUIRE_PRIVATE_KEY_JWT_FOR_CONFIDENTIAL = 'true',
+  OIDC_REQUIRE_DPOP_NONCE = 'true',
+  OIDC_MTLS_THUMBPRINT_HEADER = 'x-client-cert-thumbprint',
   REQUIRE_MFA = 'false',
-  STRICT_SESSION_BINDING = 'false',
+  STRICT_SESSION_BINDING = 'true',
+  ALLOW_DEMO_LOGIN = 'false',
   ADMIN_DEFAULT_USERNAME = 'Admin',
   ADMIN_DEFAULT_PASSWORD = 'Admin',
   COOKIE_SIGNING_SECRET,
@@ -140,6 +160,7 @@ if (COOKIE_SIGNING_SECRET.length < 32) {
 const isProduction = NODE_ENV === 'production';
 const requireMfa = REQUIRE_MFA === 'true';
 const strictSessionBinding = STRICT_SESSION_BINDING === 'true';
+const allowDemoLogin = ALLOW_DEMO_LOGIN === 'true';
 const requireAadhaarVerificationForSignup = REQUIRE_AADHAAR_VERIFICATION_FOR_SIGNUP === 'true';
 const requireAdminApprovalForSignup = REQUIRE_ADMIN_APPROVAL_FOR_SIGNUP === 'true';
 const faceAuthEnabled = FACE_AUTH_ENABLED === 'true';
@@ -152,6 +173,7 @@ const oidcDefaultRedirectUris = OIDC_REDIRECT_URIS
   ? OIDC_REDIRECT_URIS.split(',').map((item) => item.trim()).filter(Boolean)
   : [CLIENT_URL];
 const oidcDashboardCallbackPath = '/auth/oidc/callback';
+const oidcDashboardTxCookieName = 'oidc_dashboard_tx';
 const oidcDashboardCallbackUri = `${oidcIssuer}${oidcDashboardCallbackPath}`;
 const oidcLoopbackDashboardCallbackUris = Array.from(new Set([
   `http://127.0.0.1:${PORT}${oidcDashboardCallbackPath}`,
@@ -167,6 +189,14 @@ const oidcDefaultAllowedScopes = OIDC_ALLOWED_SCOPES
   .map((scope) => scope.trim())
   .filter(Boolean);
 const oidcDefaultClientConfidential = OIDC_CLIENT_CONFIDENTIAL === 'true';
+const oidcEnableJarm = OIDC_ENABLE_JARM === 'true';
+const oidcEnableDpop = OIDC_ENABLE_DPOP === 'true';
+const oidcEnableMtlsBound = OIDC_ENABLE_MTLS_BOUND === 'true';
+const oidcRequireDpop = OIDC_REQUIRE_DPOP === 'true';
+const oidcDisableHeaderMtls = OIDC_DISABLE_HEADER_MTLS === 'true';
+const oidcRequirePrivateKeyJwtForConfidential = OIDC_REQUIRE_PRIVATE_KEY_JWT_FOR_CONFIDENTIAL === 'true';
+const oidcRequireDpopNonce = OIDC_REQUIRE_DPOP_NONCE === 'true';
+const oidcMtlsThumbprintHeader = String(OIDC_MTLS_THUMBPRINT_HEADER || 'x-client-cert-thumbprint').toLowerCase();
 const oidcSigningKeyRotateIntervalMsRaw = Math.max(24, Number(OIDC_SIGNING_KEY_ROTATE_INTERVAL_HOURS) || 720) * 60 * 60 * 1000;
 const oidcSigningKeyRotateIntervalMs = Math.min(oidcSigningKeyRotateIntervalMsRaw, 2_147_000_000);
 const oauthEnabled = Boolean(
@@ -178,6 +208,10 @@ const oauthEnabled = Boolean(
   OAUTH_JWKS_URI
 );
 const authCookieMaxAgeMs = 1000 * 60 * 10;
+const oidcAssertionReplayCache = new Map();
+const dpopReplayCache = new Map();
+const dpopNonceCache = new Map();
+const PRIVATE_KEY_JWT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 
 if (isProduction) {
   const requiredHttpsEndpoints = [CLIENT_URL, oidcIssuer];
@@ -204,6 +238,16 @@ if (isProduction) {
       throw new Error(`In production, URLs must be HTTPS. Invalid: ${endpoint}`);
     }
   }
+
+  if (ADMIN_DEFAULT_USERNAME === 'Admin' && ADMIN_DEFAULT_PASSWORD === 'Admin') {
+    throw new Error('Default admin credentials are not allowed in production');
+  }
+  if (faceAuthEnabled && !FACE_AUTH_CALLBACK_SECRET) {
+    throw new Error('FACE_AUTH_CALLBACK_SECRET is required in production when FACE_AUTH_ENABLED=true');
+  }
+}
+if (!isProduction && ADMIN_DEFAULT_USERNAME === 'Admin' && ADMIN_DEFAULT_PASSWORD === 'Admin') {
+  console.warn('[security] ADMIN_DEFAULT_PASSWORD is using development default. Change it before sharing this environment.');
 }
 
 await ensureDefaultAdmin({
@@ -457,6 +501,13 @@ function htmlEscape(input) {
     .replaceAll('\'', '&#39;');
 }
 
+const scopeDescriptions = {
+  openid: 'Basic identity sign-in (required for OIDC).',
+  profile: 'Your profile details (name, avatar, basic account info).',
+  email: 'Your verified email address.',
+  offline_access: 'Refresh access in background without asking you to login repeatedly.'
+};
+
 function parseClientCredentials(req) {
   const clientAssertionType = req.body?.client_assertion_type
     ? String(req.body.client_assertion_type)
@@ -495,6 +546,64 @@ function parseClientCredentials(req) {
   };
 }
 
+async function authenticateOidcClient(req, {
+  endpointPath,
+  requireConfidential = false
+}) {
+  const {
+    clientId,
+    clientSecret,
+    clientAssertionType,
+    clientAssertion
+  } = parseClientCredentials(req);
+  if (!clientId) {
+    return { ok: false, status: 401, error: 'invalid_client', description: 'client_id is required' };
+  }
+
+  const client = await getOidcClient(clientId);
+  if (!client) {
+    return { ok: false, status: 401, error: 'invalid_client', description: 'Client authentication failed' };
+  }
+
+  if (clientAssertionType || clientAssertion) {
+    if (clientAssertionType !== PRIVATE_KEY_JWT_ASSERTION_TYPE) {
+      return { ok: false, status: 401, error: 'invalid_client', description: 'Unsupported client_assertion_type' };
+    }
+    if (!clientAssertion) {
+      return { ok: false, status: 401, error: 'invalid_client', description: 'client_assertion is required' };
+    }
+    const verified = await verifyPrivateKeyJwtAssertion({
+      req,
+      clientId,
+      assertion: String(clientAssertion),
+      endpointPath
+    });
+    if (!verified.ok) {
+      return { ok: false, status: 401, error: 'invalid_client', description: verified.reason || 'Invalid client assertion' };
+    }
+    if (requireConfidential && !client.confidential) {
+      return { ok: false, status: 401, error: 'invalid_client', description: 'Confidential client required' };
+    }
+    return { ok: true, client, clientId, method: 'private_key_jwt' };
+  }
+
+  if (!verifyClientSecret(client, clientSecret)) {
+    return { ok: false, status: 401, error: 'invalid_client', description: 'Client authentication failed' };
+  }
+  if (client.confidential && oidcRequirePrivateKeyJwtForConfidential) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'invalid_client',
+      description: 'private_key_jwt is required for confidential clients'
+    };
+  }
+  if (requireConfidential && !client.confidential) {
+    return { ok: false, status: 401, error: 'invalid_client', description: 'Confidential client required' };
+  }
+  return { ok: true, client, clientId, method: client.confidential ? 'client_secret' : 'none' };
+}
+
 function parsePositiveInt(value) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed < 0) {
@@ -512,6 +621,291 @@ function encodeQuery(params = {}) {
     search.set(key, String(value));
   }
   return search.toString();
+}
+
+function base64UrlSha256(value) {
+  return crypto.createHash('sha256').update(String(value || '')).digest('base64url');
+}
+
+function getRuntimeEndpointUrl(req, path) {
+  return `${resolveRequestOrigin(req)}${path}`;
+}
+
+function getRuntimeDpopRequestUrl(req) {
+  return `${resolveRequestOrigin(req)}${req.baseUrl || ''}${req.path}`;
+}
+
+function normalizeUri(input) {
+  try {
+    return new URL(String(input || '')).toString();
+  } catch {
+    return String(input || '');
+  }
+}
+
+function parseClientAssertionJwksMap() {
+  const map = {};
+  if (OIDC_CLIENT_ASSERTION_JWKS_JSON) {
+    try {
+      const parsed = JSON.parse(OIDC_CLIENT_ASSERTION_JWKS_JSON);
+      if (parsed && typeof parsed === 'object') {
+        Object.assign(map, parsed);
+      }
+    } catch {
+      // Ignore malformed assertion JWKS map in env.
+    }
+  }
+  if (OIDC_CLIENT_ASSERTION_PUBLIC_JWK) {
+    try {
+      const parsed = JSON.parse(OIDC_CLIENT_ASSERTION_PUBLIC_JWK);
+      map[oidcDefaultClientId] = parsed;
+    } catch {
+      // Ignore malformed default assertion key in env.
+    }
+  }
+  return map;
+}
+
+const clientAssertionJwksMap = parseClientAssertionJwksMap();
+
+function resolveClientAssertionJwks(clientId) {
+  const candidate = clientAssertionJwksMap[String(clientId || '').trim()];
+  if (!candidate) {
+    return null;
+  }
+  if (Array.isArray(candidate)) {
+    return { keys: candidate };
+  }
+  if (candidate.keys && Array.isArray(candidate.keys)) {
+    return candidate;
+  }
+  if (candidate.kty) {
+    return { keys: [candidate] };
+  }
+  return null;
+}
+
+function markReplay(cache, key, ttlMs = 5 * 60 * 1000) {
+  const now = Date.now();
+  for (const [existingKey, expiresAt] of cache.entries()) {
+    if (expiresAt <= now) {
+      cache.delete(existingKey);
+    }
+  }
+  if (cache.has(key)) {
+    return false;
+  }
+  cache.set(key, now + ttlMs);
+  return true;
+}
+
+function issueDpopNonce(res, ttlMs = 2 * 60 * 1000) {
+  const nonce = randomToken(18);
+  dpopNonceCache.set(nonce, Date.now() + ttlMs);
+  res.set('DPoP-Nonce', nonce);
+  return nonce;
+}
+
+function consumeDpopNonce(nonce) {
+  const now = Date.now();
+  for (const [existingNonce, expiresAt] of dpopNonceCache.entries()) {
+    if (expiresAt <= now) {
+      dpopNonceCache.delete(existingNonce);
+    }
+  }
+  const key = String(nonce || '');
+  if (!key || !dpopNonceCache.has(key)) {
+    return false;
+  }
+  dpopNonceCache.delete(key);
+  return true;
+}
+
+async function verifyPrivateKeyJwtAssertion({
+  req,
+  clientId,
+  assertion,
+  endpointPath
+}) {
+  const jwks = resolveClientAssertionJwks(clientId);
+  if (!jwks) {
+    return { ok: false, reason: 'No public key is configured for private_key_jwt' };
+  }
+  try {
+    const keyset = createLocalJWKSet(jwks);
+    const endpointAudience = getRuntimeEndpointUrl(req, endpointPath);
+    const { payload } = await jwtVerify(assertion, keyset, {
+      issuer: clientId,
+      subject: clientId,
+      audience: [endpointAudience, oidcIssuer, `${oidcIssuer}${endpointPath}`],
+      clockTolerance: 30
+    });
+    const jti = String(payload?.jti || '');
+    if (!jti) {
+      return { ok: false, reason: 'Missing jti in client assertion' };
+    }
+    if (!markReplay(oidcAssertionReplayCache, `${clientId}:${jti}`, 5 * 60 * 1000)) {
+      return { ok: false, reason: 'Replayed client assertion detected' };
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: error.message || 'Invalid client assertion' };
+  }
+}
+
+function getMtlsThumbprint(req) {
+  const raw = req.get(oidcMtlsThumbprintHeader) || '';
+  const normalized = String(raw).trim();
+  if (!normalized) return null;
+  return normalized;
+}
+
+async function verifyDpopProof({
+  req,
+  htm,
+  htu,
+  accessToken = null
+}) {
+  if (!oidcEnableDpop) {
+    return { ok: false, reason: 'DPoP is disabled' };
+  }
+
+  const proof = req.get('dpop');
+  if (!proof) {
+    return { ok: false, reason: 'Missing DPoP proof' };
+  }
+  let header;
+  try {
+    header = decodeProtectedHeader(proof);
+  } catch {
+    return { ok: false, reason: 'Invalid DPoP proof header' };
+  }
+  const typ = String(header?.typ || '').toLowerCase();
+  if (typ !== 'dpop+jwt') {
+    return { ok: false, reason: 'Invalid DPoP typ header' };
+  }
+  if (!header?.jwk || typeof header.jwk !== 'object') {
+    return { ok: false, reason: 'DPoP JWK is missing' };
+  }
+  const alg = String(header?.alg || '');
+  if (!alg || alg.toLowerCase() === 'none') {
+    return { ok: false, reason: 'Invalid DPoP alg header' };
+  }
+
+  const jwks = createLocalJWKSet({ keys: [header.jwk] });
+  try {
+    const { payload } = await jwtVerify(proof, jwks, { clockTolerance: 15, maxTokenAge: '120s' });
+    const expectedHtm = String(htm || '').toUpperCase();
+    const proofHtm = String(payload?.htm || '').toUpperCase();
+    if (!proofHtm || proofHtm !== expectedHtm) {
+      return { ok: false, reason: 'DPoP htm mismatch' };
+    }
+    const expectedHtu = normalizeUri(htu);
+    const proofHtu = normalizeUri(payload?.htu);
+    if (!proofHtu || proofHtu !== expectedHtu) {
+      return { ok: false, reason: 'DPoP htu mismatch' };
+    }
+    const jti = String(payload?.jti || '');
+    if (!jti) {
+      return { ok: false, reason: 'Missing DPoP jti' };
+    }
+    const jkt = await calculateJwkThumbprint(header.jwk, 'sha256');
+    if (!markReplay(dpopReplayCache, `${jkt}:${jti}`, 5 * 60 * 1000)) {
+      return { ok: false, reason: 'Replayed DPoP proof detected' };
+    }
+    if (accessToken) {
+      const ath = String(payload?.ath || '');
+      if (!ath || ath !== base64UrlSha256(accessToken)) {
+        return { ok: false, reason: 'DPoP ath mismatch' };
+      }
+    }
+    return { ok: true, jkt, nonce: String(payload?.nonce || '') };
+  } catch (error) {
+    return { ok: false, reason: error.message || 'Invalid DPoP proof' };
+  }
+}
+
+async function requireDpopForProtectedApis(req, res, next) {
+  if (!oidcRequireDpop) {
+    return next();
+  }
+  const dpopCheck = await verifyDpopProof({
+    req,
+    htm: req.method,
+    htu: getRuntimeDpopRequestUrl(req)
+  });
+  if (!dpopCheck.ok) {
+    issueDpopNonce(res);
+    res.set('WWW-Authenticate', 'DPoP error="use_dpop_nonce"');
+    return res.status(401).json({ error: 'use_dpop_nonce' });
+  }
+  if (oidcRequireDpopNonce && !consumeDpopNonce(dpopCheck.nonce)) {
+    issueDpopNonce(res);
+    res.set('WWW-Authenticate', 'DPoP error="use_dpop_nonce"');
+    return res.status(401).json({ error: 'use_dpop_nonce' });
+  }
+  if (oidcRequireDpopNonce) {
+    issueDpopNonce(res);
+  }
+  req.dpopJkt = dpopCheck.jkt;
+  return next();
+}
+
+function renderFormPostRedirect({ action, fields = {} }) {
+  const target = htmlEscape(action);
+  const hiddenInputs = Object.entries(fields)
+    .filter(([, value]) => value !== undefined && value !== null && String(value) !== '')
+    .map(([name, value]) => `<input type="hidden" name="${htmlEscape(name)}" value="${htmlEscape(value)}" />`)
+    .join('');
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Redirecting...</title></head>
+<body>
+  <form id="oauth-post-redirect" method="post" action="${target}">
+    ${hiddenInputs}
+  </form>
+  <script>document.getElementById('oauth-post-redirect').submit();</script>
+</body>
+</html>`;
+}
+
+async function buildAuthorizeResponse({
+  req,
+  clientId,
+  redirectUri,
+  responseMode = 'query',
+  params = {}
+}) {
+  const mode = String(responseMode || 'query').toLowerCase();
+  if (mode === 'query') {
+    const redirect = new URL(redirectUri);
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === null || value === '') continue;
+      redirect.searchParams.set(key, String(value));
+    }
+    return { type: 'redirect', value: redirect.toString() };
+  }
+  if (mode === 'form_post') {
+    return { type: 'form_post', value: renderFormPostRedirect({ action: redirectUri, fields: params }) };
+  }
+
+  if (oidcEnableJarm && (mode === 'query.jwt' || mode === 'form_post.jwt')) {
+    const responseJwt = await issueAuthorizationResponseJwt({
+      issuer: oidcIssuer,
+      audience: clientId,
+      payload: params
+    });
+    if (mode === 'query.jwt') {
+      const redirect = new URL(redirectUri);
+      redirect.searchParams.set('response', responseJwt);
+      return { type: 'redirect', value: redirect.toString() };
+    }
+    return {
+      type: 'form_post',
+      value: renderFormPostRedirect({ action: redirectUri, fields: { response: responseJwt } })
+    };
+  }
+  throw new Error('Unsupported response_mode');
 }
 
 function resolveRequestOrigin(req) {
@@ -540,18 +934,24 @@ async function resolvePrincipalFromLogin(login, password) {
   return { principal, authFailure };
 }
 
-async function buildDashboardAuthorizeUrl(req, loginHint = '') {
+async function buildDashboardAuthorizeUrl(req, res, loginHint = '') {
   const verifier = randomToken(64);
   const nonce = randomToken(24);
+  const state = randomToken(24);
   const runtimeIssuer = resolveRequestOrigin(req);
   const runtimeCallbackUri = `${runtimeIssuer}${oidcDashboardCallbackPath}`;
   const txState = {
+    state,
     nonce,
     verifier,
     callbackUri: runtimeCallbackUri,
     createdAt: Date.now()
   };
-  const stateToken = sealState(txState, COOKIE_SIGNING_SECRET);
+  res.cookie(
+    oidcDashboardTxCookieName,
+    sealState(txState, COOKIE_SIGNING_SECRET),
+    cookieOptions(authCookieMaxAgeMs)
+  );
 
   const registeredClient = await getOidcClient(oidcDefaultClientId);
   const allowedScopeSet = new Set(
@@ -568,18 +968,28 @@ async function buildDashboardAuthorizeUrl(req, loginHint = '') {
     throw new Error('OIDC client is misconfigured: openid scope is required');
   }
 
-  const authorizeUrl = new URL(`${runtimeIssuer}/oauth/authorize`);
-  authorizeUrl.searchParams.set('response_type', 'code');
-  authorizeUrl.searchParams.set('client_id', oidcDefaultClientId);
-  authorizeUrl.searchParams.set('redirect_uri', runtimeCallbackUri);
-  authorizeUrl.searchParams.set('scope', requestedScopes.join(' '));
-  authorizeUrl.searchParams.set('state', stateToken);
-  authorizeUrl.searchParams.set('code_challenge', codeChallengeFromVerifier(verifier));
-  authorizeUrl.searchParams.set('code_challenge_method', 'S256');
-  authorizeUrl.searchParams.set('nonce', nonce);
+  const parParams = {
+    client_id: oidcDefaultClientId,
+    response_type: 'code',
+    redirect_uri: runtimeCallbackUri,
+    scope: requestedScopes.join(' '),
+    state,
+    code_challenge: codeChallengeFromVerifier(verifier),
+    code_challenge_method: 'S256',
+    nonce
+  };
   if (loginHint) {
-    authorizeUrl.searchParams.set('login_hint', loginHint);
+    parParams.login_hint = loginHint;
   }
+
+  const { requestUri } = await createPushedAuthorizationRequest({
+    clientId: oidcDefaultClientId,
+    params: parParams
+  });
+
+  const authorizeUrl = new URL(`${runtimeIssuer}/oauth/authorize`);
+  authorizeUrl.searchParams.set('client_id', oidcDefaultClientId);
+  authorizeUrl.searchParams.set('request_uri', requestUri);
 
   return authorizeUrl.toString();
 }
@@ -607,51 +1017,170 @@ function renderConsentPage({
   clientId,
   scope,
   redirectUri,
-  state
+  state,
+  consentNonce
 }) {
   const escapedClientId = htmlEscape(clientId);
-  const escapedScope = htmlEscape(scope);
   const escapedRedirect = htmlEscape(redirectUri);
   const escapedState = htmlEscape(state);
+  const escapedConsentNonce = htmlEscape(consentNonce);
+  const requestedScopes = parseScope(scope || '');
+  const scopeListHtml = requestedScopes.map((item) => {
+    const label = htmlEscape(item);
+    const description = htmlEscape(scopeDescriptions[item] || 'Additional access requested by this client.');
+    return `<li><strong>${label}</strong><span>${description}</span></li>`;
+  }).join('');
 
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Consent</title>
+  <title>Review Permission Request</title>
   <style>
-    body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; background:#f4f6f8; margin:0; padding:24px; }
-    .card { max-width:560px; margin:40px auto; background:#fff; border-radius:12px; padding:24px; box-shadow:0 8px 30px rgba(0,0,0,.08); }
-    h1 { margin:0 0 8px; font-size:24px; color:#111827; }
-    p { margin:8px 0; color:#374151; }
-    .meta { font-size:13px; color:#6b7280; }
-    .actions { display:flex; gap:12px; margin-top:20px; }
-    button { border:0; border-radius:8px; padding:10px 14px; font-weight:600; cursor:pointer; }
-    .approve { background:#0f766e; color:#fff; }
-    .deny { background:#e5e7eb; color:#111827; }
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "IBM Plex Sans", "Segoe UI", Arial, sans-serif;
+      margin: 0;
+      min-height: 100vh;
+      padding: 24px;
+      background: radial-gradient(circle at 20% 0%, #e0f2fe 0%, #f8fafc 45%, #f3f4f6 100%);
+      color: #111827;
+      display: grid;
+      place-items: center;
+    }
+    .card {
+      width: 100%;
+      max-width: 680px;
+      border-radius: 18px;
+      background: rgba(255,255,255,0.95);
+      border: 1px solid #dbe4ef;
+      box-shadow: 0 22px 55px rgba(15, 23, 42, 0.14);
+      overflow: hidden;
+    }
+    .header {
+      padding: 24px 26px 10px;
+      border-bottom: 1px solid #e5e7eb;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: .04em;
+      color: #0f766e;
+      background: #ccfbf1;
+      border: 1px solid #99f6e4;
+      border-radius: 999px;
+      padding: 4px 10px;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 26px;
+      line-height: 1.2;
+    }
+    .subtitle {
+      margin: 10px 0 6px;
+      color: #475569;
+      font-size: 14px;
+    }
+    .client {
+      font-weight: 700;
+      color: #0f172a;
+      word-break: break-all;
+    }
+    .body {
+      padding: 18px 26px 26px;
+    }
+    .meta {
+      font-size: 12px;
+      color: #64748b;
+      margin-bottom: 14px;
+      word-break: break-all;
+    }
+    ul.scopes {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 10px;
+    }
+    ul.scopes li {
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 12px 13px;
+      background: #f8fafc;
+      display: grid;
+      gap: 4px;
+    }
+    ul.scopes li strong {
+      font-size: 14px;
+      color: #0f172a;
+      text-transform: lowercase;
+    }
+    ul.scopes li span {
+      font-size: 13px;
+      color: #475569;
+      line-height: 1.45;
+    }
+    .actions {
+      margin-top: 20px;
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    button {
+      border: 0;
+      border-radius: 10px;
+      padding: 11px 16px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform .12s ease, box-shadow .12s ease;
+    }
+    button:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 8px 18px rgba(15,23,42,.14);
+    }
+    .approve {
+      background: linear-gradient(135deg, #0f766e, #0f9b7b);
+      color: #fff;
+      min-width: 170px;
+    }
+    .deny {
+      background: #e2e8f0;
+      color: #111827;
+      min-width: 120px;
+    }
   </style>
 </head>
 <body>
   <main class="card">
-    <h1>Authorize access</h1>
-    <p><strong>${escapedClientId}</strong> is requesting the following scopes:</p>
-    <p>${escapedScope}</p>
-    <p class="meta">Redirect URI: ${escapedRedirect}</p>
-    <form method="post" action="/oauth/consent">
-      <input type="hidden" name="decision" value="approve" />
-      <input type="hidden" name="state" value="${escapedState}" />
-      <div class="actions">
-        <button class="approve" type="submit">Approve</button>
-      </div>
-    </form>
-    <form method="post" action="/oauth/consent">
-      <input type="hidden" name="decision" value="deny" />
-      <input type="hidden" name="state" value="${escapedState}" />
-      <div class="actions">
-        <button class="deny" type="submit">Deny</button>
-      </div>
-    </form>
+    <header class="header">
+      <span class="badge">SECURE CONSENT</span>
+      <h1>Approve Access Request</h1>
+      <p class="subtitle"><span class="client">${escapedClientId}</span> wants permission to access your account.</p>
+    </header>
+    <section class="body">
+      <p class="meta">Redirect destination: ${escapedRedirect}</p>
+      <ul class="scopes">${scopeListHtml}</ul>
+      <form method="post" action="/oauth/consent">
+        <input type="hidden" name="decision" value="approve" />
+        <input type="hidden" name="state" value="${escapedState}" />
+        <input type="hidden" name="consent_nonce" value="${escapedConsentNonce}" />
+        <div class="actions">
+          <button class="approve" type="submit">Approve and Continue</button>
+        </div>
+      </form>
+      <form method="post" action="/oauth/consent">
+        <input type="hidden" name="decision" value="deny" />
+        <input type="hidden" name="state" value="${escapedState}" />
+        <input type="hidden" name="consent_nonce" value="${escapedConsentNonce}" />
+        <div class="actions">
+          <button class="deny" type="submit">Deny</button>
+        </div>
+      </form>
+    </section>
   </main>
 </body>
 </html>`;
@@ -671,14 +1200,20 @@ app.get('/.well-known/openid-configuration', noStore, (_req, res) => {
     response_types_supported: ['code'],
     subject_types_supported: ['public'],
     id_token_signing_alg_values_supported: ['RS256'],
+    authorization_signing_alg_values_supported: ['RS256'],
     code_challenge_methods_supported: ['S256'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
-    token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'none'],
-    introspection_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
-    revocation_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+    token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'private_key_jwt', 'none'],
+    token_endpoint_auth_signing_alg_values_supported: ['RS256'],
+    introspection_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'private_key_jwt'],
+    introspection_endpoint_auth_signing_alg_values_supported: ['RS256'],
+    revocation_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic', 'private_key_jwt'],
+    revocation_endpoint_auth_signing_alg_values_supported: ['RS256'],
+    response_modes_supported: ['query', 'form_post', 'query.jwt', 'form_post.jwt'],
     prompt_values_supported: ['none', 'login', 'consent'],
     claims_parameter_supported: false,
-    scopes_supported: ['openid', 'profile', 'email', 'offline_access']
+    scopes_supported: ['openid', 'profile', 'email', 'offline_access'],
+    dpop_signing_alg_values_supported: ['RS256', 'ES256', 'EdDSA']
   });
 });
 
@@ -788,7 +1323,8 @@ app.get('/oauth/consent', authRateLimit, noStore, async (req, res) => {
     clientId: tx.clientId,
     scope: tx.scope,
     redirectUri: tx.redirectUri,
-    state: tx.state
+    state: tx.state,
+    consentNonce: tx.consentNonce || ''
   }));
 });
 
@@ -800,7 +1336,8 @@ app.post('/oauth/consent', authRateLimit, noStore, async (req, res) => {
 
   const decision = String(req.body?.decision || '').toLowerCase();
   const state = String(req.body?.state || '');
-  if (!decision || !state || state !== tx.state) {
+  const consentNonce = String(req.body?.consent_nonce || '');
+  if (!decision || !state || !consentNonce || state !== tx.state || consentNonce !== tx.consentNonce) {
     return res.status(400).send('Invalid consent form submission.');
   }
 
@@ -810,13 +1347,21 @@ app.post('/oauth/consent', authRateLimit, noStore, async (req, res) => {
   }
 
   if (decision !== 'approve') {
-    return oauthErrorResponse({
-      res,
-      error: 'access_denied',
-      description: 'User denied consent',
+    const response = await buildAuthorizeResponse({
+      req,
+      clientId: tx.clientId,
       redirectUri: tx.redirectUri,
-      state: tx.state
+      responseMode: tx.responseMode || 'query',
+      params: {
+        error: 'access_denied',
+        error_description: 'User denied consent',
+        state: tx.state
+      }
     });
+    if (response.type === 'form_post') {
+      return res.status(200).type('html').send(response.value);
+    }
+    return res.redirect(response.value);
   }
 
   await saveOidcConsent({
@@ -844,32 +1389,17 @@ app.post('/oauth/consent', authRateLimit, noStore, async (req, res) => {
 });
 
 app.post('/oauth/par', authRateLimit, noStore, async (req, res) => {
-  const {
-    clientId,
-    clientSecret,
-    clientAssertionType,
-    clientAssertion
-  } = parseClientCredentials(req);
-  if (!clientId) {
-    return res.status(401).json({
-      error: 'invalid_client',
-      error_description: 'client authentication required'
+  const clientAuth = await authenticateOidcClient(req, {
+    endpointPath: '/oauth/par',
+    requireConfidential: false
+  });
+  if (!clientAuth.ok) {
+    return res.status(clientAuth.status).json({
+      error: clientAuth.error,
+      error_description: clientAuth.description
     });
   }
-  if (clientAssertionType || clientAssertion) {
-    return res.status(401).json({
-      error: 'invalid_client',
-      error_description: 'client_assertion is not supported yet'
-    });
-  }
-
-  const client = await getOidcClient(clientId);
-  if (!client || !verifyClientSecret(client, clientSecret)) {
-    return res.status(401).json({
-      error: 'invalid_client',
-      error_description: 'client authentication failed'
-    });
-  }
+  const { clientId } = clientAuth;
 
   const {
     response_type,
@@ -877,8 +1407,10 @@ app.post('/oauth/par', authRateLimit, noStore, async (req, res) => {
     scope,
     state,
     nonce,
+    login_hint,
     code_challenge,
     code_challenge_method,
+    response_mode,
     prompt,
     max_age,
     ui_locales,
@@ -894,8 +1426,10 @@ app.post('/oauth/par', authRateLimit, noStore, async (req, res) => {
       scope,
       state,
       nonce,
+      login_hint,
       code_challenge,
       code_challenge_method,
+      response_mode,
       prompt,
       max_age,
       ui_locales,
@@ -944,6 +1478,7 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
   const codeChallenge = String(req.query.code_challenge || parParams.code_challenge || '');
   const codeChallengeMethod = String(req.query.code_challenge_method || parParams.code_challenge_method || '');
   const prompt = String(req.query.prompt || parParams.prompt || '');
+  const responseMode = String(req.query.response_mode || parParams.response_mode || '');
   const maxAgeSource = req.query.max_age ?? parParams.max_age;
   const maxAge = maxAgeSource !== undefined ? parsePositiveInt(maxAgeSource) : null;
   const uiLocales = req.query.ui_locales ? String(req.query.ui_locales) : (parParams.ui_locales ? String(parParams.ui_locales) : null);
@@ -961,6 +1496,7 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
   const finalCodeChallenge = codeChallenge || currentTx?.codeChallenge || '';
   const finalChallengeMethod = codeChallengeMethod || currentTx?.codeChallengeMethod || '';
   const finalResponseType = responseType || currentTx?.responseType || 'code';
+  const finalResponseMode = (responseMode || currentTx?.responseMode || 'query').toLowerCase();
   const finalPrompt = prompt || currentTx?.prompt || '';
   const finalMaxAge = maxAge !== null ? maxAge : (currentTx?.maxAge ?? null);
   const finalUiLocales = uiLocales || currentTx?.uiLocales || null;
@@ -970,6 +1506,7 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
   const promptHasLogin = promptValues.includes('login');
   const promptHasConsent = promptValues.includes('consent');
   const allowedPromptValues = new Set(['none', 'login', 'consent']);
+  const allowedResponseModes = new Set(['query', 'form_post', 'query.jwt', 'form_post.jwt']);
   if (maxAgeSource !== undefined && maxAge === null) {
     return oauthErrorResponse({
       res,
@@ -978,111 +1515,121 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
     });
   }
 
+  const sendAuthorizeResponse = async (params) => {
+    const response = await buildAuthorizeResponse({
+      req,
+      clientId: finalClientId,
+      redirectUri: finalRedirectUri,
+      responseMode: finalResponseMode,
+      params
+    });
+    if (response.type === 'form_post') {
+      return res.status(200).type('html').send(response.value);
+    }
+    return res.redirect(response.value);
+  };
+
+  const sendAuthorizeError = async ({ error, description, status = 400 }) => {
+    if (!finalRedirectUri) {
+      return res.status(status).json({
+        error,
+        error_description: description
+      });
+    }
+    return sendAuthorizeResponse({
+      error,
+      error_description: description,
+      state: finalState || undefined
+    });
+  };
+
   const client = await getOidcClient(finalClientId);
   if (!client) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_client',
       description: 'Unknown client_id'
     });
   }
 
   if (!finalRedirectUri || !client.redirectUris.includes(finalRedirectUri)) {
-    return oauthErrorResponse({
-      res,
+    return res.status(400).json({
       error: 'invalid_request',
-      description: 'redirect_uri is invalid',
-      redirectUri: client.redirectUris[0] || null,
-      state: finalState || null
+      error_description: 'redirect_uri is invalid'
+    });
+  }
+  if (!allowedResponseModes.has(finalResponseMode)) {
+    return sendAuthorizeError({
+      error: 'invalid_request',
+      description: 'Unsupported response_mode'
+    });
+  }
+  if (!oidcEnableJarm && finalResponseMode.endsWith('.jwt')) {
+    return sendAuthorizeError({
+      error: 'invalid_request',
+      description: 'JARM response modes are disabled'
     });
   }
 
   if (finalResponseType !== 'code') {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'unsupported_response_type',
-      description: 'Only response_type=code is supported',
-      redirectUri: finalRedirectUri,
-      state: finalState || null
+      description: 'Only response_type=code is supported'
     });
   }
 
   if (!finalState) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_request',
-      description: 'state is required',
-      redirectUri: finalRedirectUri
+      description: 'state is required'
     });
   }
 
   if (finalPrompt && promptHasNone && promptValues.length > 1) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_request',
-      description: 'prompt=none cannot be combined with other prompt values',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'prompt=none cannot be combined with other prompt values'
     });
   }
   if (promptValues.some((value) => !allowedPromptValues.has(value))) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_request',
-      description: 'Unsupported prompt value',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'Unsupported prompt value'
     });
   }
 
   if (finalClaims) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_request',
-      description: 'claims parameter is not supported',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'claims parameter is not supported'
     });
   }
 
   if (!finalCodeChallenge || finalChallengeMethod !== 'S256') {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_request',
-      description: 'PKCE with code_challenge_method=S256 is required',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'PKCE with code_challenge_method=S256 is required'
     });
   }
 
   const scopes = parseScope(finalScope);
   if (!scopes.length) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_scope',
-      description: 'scope is required',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'scope is required'
     });
   }
 
   if (!scopes.every((scope) => client.allowedScopes.includes(scope))) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_scope',
-      description: 'One or more requested scopes are not allowed',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'One or more requested scopes are not allowed'
     });
   }
 
   if (scopes.includes('openid') && !finalNonce) {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'invalid_request',
-      description: 'nonce is required when requesting openid scope',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'nonce is required when requesting openid scope'
     });
   }
 
@@ -1103,12 +1650,9 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
 
   if (requiresLogin) {
     if (promptHasNone) {
-      return oauthErrorResponse({
-        res,
+      return sendAuthorizeError({
         error: 'login_required',
-        description: 'User authentication is required',
-        redirectUri: finalRedirectUri,
-        state: finalState
+        description: 'User authentication is required'
       });
     }
 
@@ -1130,9 +1674,11 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
       redirectUri: finalRedirectUri,
       scope: finalScope,
       state: finalState,
+      consentNonce: currentTx?.consentNonce || randomToken(16),
       nonce: finalNonce || null,
       codeChallenge: finalCodeChallenge,
       codeChallengeMethod: finalChallengeMethod,
+      responseMode: finalResponseMode,
       prompt: finalPrompt,
       maxAge: finalMaxAge,
       uiLocales: finalUiLocales,
@@ -1144,12 +1690,9 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
   }
 
   if (session.user.status === 'pending') {
-    return oauthErrorResponse({
-      res,
+    return sendAuthorizeError({
       error: 'access_denied',
-      description: 'User account is pending approval',
-      redirectUri: finalRedirectUri,
-      state: finalState
+      description: 'User account is pending approval'
     });
   }
 
@@ -1160,12 +1703,9 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
   }));
   if (requireConsent) {
     if (promptHasNone) {
-      return oauthErrorResponse({
-        res,
+      return sendAuthorizeError({
         error: 'consent_required',
-        description: 'User consent is required',
-        redirectUri: finalRedirectUri,
-        state: finalState
+        description: 'User consent is required'
       });
     }
 
@@ -1175,9 +1715,11 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
       redirectUri: finalRedirectUri,
       scope: finalScope,
       state: finalState,
+      consentNonce: currentTx?.consentNonce || randomToken(16),
       nonce: finalNonce || null,
       codeChallenge: finalCodeChallenge,
       codeChallengeMethod: finalChallengeMethod,
+      responseMode: finalResponseMode,
       prompt: finalPrompt,
       maxAge: finalMaxAge,
       uiLocales: finalUiLocales,
@@ -1202,42 +1744,76 @@ app.get('/oauth/authorize', authRateLimit, noStore, async (req, res) => {
   });
 
   res.clearCookie('oidc_tx', cookieOptions(0));
-  const redirect = new URL(finalRedirectUri);
-  redirect.searchParams.set('code', code);
-  redirect.searchParams.set('state', finalState);
-  return res.redirect(redirect.toString());
+  return sendAuthorizeResponse({
+    code,
+    state: finalState
+  });
 });
 
 app.post('/oauth/token', authRateLimit, noStore, async (req, res) => {
   try {
     const grantType = String(req.body?.grant_type || '');
-    const {
-      clientId,
-      clientSecret,
-      clientAssertionType,
-      clientAssertion
-    } = parseClientCredentials(req);
-
-    if (!clientId) {
-      return res.status(401).json({
-        error: 'invalid_client',
-        error_description: 'client_id is required'
-      });
-    }
-    if (clientAssertionType || clientAssertion) {
-      return res.status(401).json({
-        error: 'invalid_client',
-        error_description: 'client_assertion is not supported yet'
-      });
-    }
-
-    const client = await getOidcClient(clientId);
-    if (!client || !verifyClientSecret(client, clientSecret)) {
+    const clientAuth = await authenticateOidcClient(req, {
+      endpointPath: '/oauth/token',
+      requireConfidential: false
+    });
+    if (!clientAuth.ok) {
       res.set('WWW-Authenticate', 'Basic realm="oauth2/token"');
       return res.status(401).json({
-        error: 'invalid_client',
-        error_description: 'Client authentication failed'
+        error: clientAuth.error,
+        error_description: clientAuth.description
       });
+    }
+    const { clientId } = clientAuth;
+
+    const tokenEndpointUrl = getRuntimeEndpointUrl(req, '/oauth/token');
+    const hasDpop = Boolean(req.get('dpop'));
+    if (oidcRequireDpop && !hasDpop) {
+      issueDpopNonce(res);
+      res.set('WWW-Authenticate', 'DPoP error="use_dpop_nonce"');
+      return res.status(401).json({
+        error: 'use_dpop_nonce',
+        error_description: 'DPoP proof is required'
+      });
+    }
+    const mtlsThumbprint = (!oidcDisableHeaderMtls && oidcEnableMtlsBound) ? getMtlsThumbprint(req) : null;
+    if (hasDpop && mtlsThumbprint) {
+      return res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'Use either DPoP or mTLS binding, not both'
+      });
+    }
+    let cnf = null;
+    let tokenType = 'Bearer';
+    if (hasDpop) {
+      const dpopCheck = await verifyDpopProof({
+        req,
+        htm: 'POST',
+        htu: tokenEndpointUrl
+      });
+      if (!dpopCheck.ok) {
+        issueDpopNonce(res);
+        res.set('WWW-Authenticate', `DPoP error="invalid_dpop_proof", error_description="${htmlEscape(dpopCheck.reason || 'Invalid DPoP proof')}"`);
+        return res.status(401).json({
+          error: 'invalid_dpop_proof',
+          error_description: dpopCheck.reason || 'Invalid DPoP proof'
+        });
+      }
+      if (oidcRequireDpopNonce && !consumeDpopNonce(dpopCheck.nonce)) {
+        issueDpopNonce(res);
+        res.set('WWW-Authenticate', 'DPoP error="use_dpop_nonce"');
+        return res.status(401).json({
+          error: 'use_dpop_nonce',
+          error_description: 'Valid DPoP nonce is required'
+        });
+      }
+      if (oidcRequireDpopNonce) {
+        issueDpopNonce(res);
+      }
+      cnf = { jkt: dpopCheck.jkt };
+      tokenType = 'DPoP';
+    } else if (mtlsThumbprint) {
+      cnf = { 'x5t#S256': mtlsThumbprint };
     }
 
     if (grantType === 'authorization_code') {
@@ -1256,7 +1832,9 @@ app.post('/oauth/token', authRateLimit, noStore, async (req, res) => {
         clientId,
         redirectUri,
         codeVerifier,
-        issuer: oidcIssuer
+        issuer: oidcIssuer,
+        cnf,
+        tokenType
       });
       return res.json(tokenSet);
     }
@@ -1273,7 +1851,9 @@ app.post('/oauth/token', authRateLimit, noStore, async (req, res) => {
       const tokenSet = await exchangeRefreshToken({
         refreshToken,
         clientId,
-        issuer: oidcIssuer
+        issuer: oidcIssuer,
+        cnf,
+        tokenType
       });
       return res.json(tokenSet);
     }
@@ -1292,39 +1872,87 @@ app.post('/oauth/token', authRateLimit, noStore, async (req, res) => {
 
 app.get('/oauth/userinfo', noStore, async (req, res) => {
   const authorization = req.get('authorization') || '';
-  if (!authorization.startsWith('Bearer ')) {
+  const hasBearer = authorization.startsWith('Bearer ');
+  const hasDpopScheme = authorization.startsWith('DPoP ');
+  if (!hasBearer && !hasDpopScheme) {
     res.set('WWW-Authenticate', 'Bearer realm="userinfo"');
     return res.status(401).json({ error: 'invalid_token' });
   }
 
-  const accessToken = authorization.slice('Bearer '.length).trim();
-  const userInfo = await resolveUserInfo(accessToken);
-  if (!userInfo) {
+  const accessToken = authorization.slice((hasDpopScheme ? 'DPoP ' : 'Bearer ').length).trim();
+  const accessRecord = await getAccessToken(accessToken);
+  if (!accessRecord) {
     res.set('WWW-Authenticate', 'Bearer error="invalid_token"');
     return res.status(401).json({ error: 'invalid_token' });
   }
 
-  return res.json(userInfo);
+  if (oidcRequireDpop) {
+    const dpopRequiredCheck = await verifyDpopProof({
+      req,
+      htm: 'GET',
+      htu: getRuntimeEndpointUrl(req, '/oauth/userinfo'),
+      accessToken
+    });
+    if (!dpopRequiredCheck.ok) {
+      issueDpopNonce(res);
+      res.set('WWW-Authenticate', 'DPoP error="use_dpop_nonce"');
+      return res.status(401).json({ error: 'use_dpop_nonce' });
+    }
+    if (oidcRequireDpopNonce && !consumeDpopNonce(dpopRequiredCheck.nonce)) {
+      issueDpopNonce(res);
+      res.set('WWW-Authenticate', 'DPoP error="use_dpop_nonce"');
+      return res.status(401).json({ error: 'use_dpop_nonce' });
+    }
+    if (oidcRequireDpopNonce) {
+      issueDpopNonce(res);
+    }
+    const tokenJkt = accessRecord.user?.cnf?.jkt || null;
+    if (tokenJkt && dpopRequiredCheck.jkt !== tokenJkt) {
+      res.set('WWW-Authenticate', 'DPoP error="invalid_dpop_proof"');
+      return res.status(401).json({ error: 'invalid_dpop_proof' });
+    }
+  }
+
+  const tokenCnf = accessRecord.user?.cnf || null;
+  if (!oidcRequireDpop && tokenCnf?.jkt) {
+    const dpopCheck = await verifyDpopProof({
+      req,
+      htm: 'GET',
+      htu: getRuntimeEndpointUrl(req, '/oauth/userinfo'),
+      accessToken
+    });
+    if (!dpopCheck.ok || dpopCheck.jkt !== tokenCnf.jkt) {
+      res.set('WWW-Authenticate', 'DPoP error="invalid_dpop_proof"');
+      return res.status(401).json({ error: 'invalid_dpop_proof' });
+    }
+  }
+  if (!oidcDisableHeaderMtls && tokenCnf?.['x5t#S256']) {
+    const presentedThumbprint = getMtlsThumbprint(req);
+    if (!presentedThumbprint || presentedThumbprint !== tokenCnf['x5t#S256']) {
+      res.set('WWW-Authenticate', 'Bearer error="invalid_token"');
+      return res.status(401).json({ error: 'invalid_token' });
+    }
+  }
+
+  return res.json({
+    sub: accessRecord.user.sub || accessRecord.user.id,
+    role: accessRecord.user.role || 'user',
+    status: accessRecord.user.status || 'approved',
+    name: accessRecord.user.name || null,
+    email: accessRecord.user.email || null,
+    email_verified: Boolean(accessRecord.user.email)
+  });
 });
 
 app.post('/oauth/introspect', authRateLimit, noStore, async (req, res) => {
-  const {
-    clientId,
-    clientSecret,
-    clientAssertionType,
-    clientAssertion
-  } = parseClientCredentials(req);
-  if (!clientId) {
+  const clientAuth = await authenticateOidcClient(req, {
+    endpointPath: '/oauth/introspect',
+    requireConfidential: true
+  });
+  if (!clientAuth.ok) {
     return res.status(401).json({ error: 'invalid_client' });
   }
-  if (clientAssertionType || clientAssertion) {
-    return res.status(401).json({ error: 'invalid_client' });
-  }
-
-  const client = await getOidcClient(clientId);
-  if (!client || !client.confidential || !verifyClientSecret(client, clientSecret)) {
-    return res.status(401).json({ error: 'invalid_client' });
-  }
+  const { clientId } = clientAuth;
 
   const token = String(req.body?.token || '');
   if (!token) {
@@ -1340,24 +1968,15 @@ app.post('/oauth/introspect', authRateLimit, noStore, async (req, res) => {
 });
 
 app.post('/oauth/revoke', authRateLimit, noStore, async (req, res) => {
-  const {
-    clientId,
-    clientSecret,
-    clientAssertionType,
-    clientAssertion
-  } = parseClientCredentials(req);
-  if (!clientId) {
-    return res.status(401).json({ error: 'invalid_client' });
-  }
-  if (clientAssertionType || clientAssertion) {
-    return res.status(401).json({ error: 'invalid_client' });
-  }
-
-  const client = await getOidcClient(clientId);
-  if (!client || !client.confidential || !verifyClientSecret(client, clientSecret)) {
+  const clientAuth = await authenticateOidcClient(req, {
+    endpointPath: '/oauth/revoke',
+    requireConfidential: true
+  });
+  if (!clientAuth.ok) {
     res.set('WWW-Authenticate', 'Basic realm="oauth2/revoke"');
     return res.status(401).json({ error: 'invalid_client' });
   }
+  const { clientId } = clientAuth;
 
   const token = String(req.body?.token || '');
   const tokenTypeHint = req.body?.token_type_hint ? String(req.body.token_type_hint) : null;
@@ -1378,6 +1997,12 @@ app.get('/oauth/logout', noStore, async (req, res) => {
   const state = req.query.state ? String(req.query.state) : null;
 
   if (req.signedCookies.sid) {
+    const session = await getSession(req.signedCookies.sid);
+    if (session?.user?.sub) {
+      await clearOidcConsent({
+        userSub: session.user.sub
+      });
+    }
     await deleteSession(req.signedCookies.sid);
   }
   res.clearCookie('sid', cookieOptions(0));
@@ -1407,7 +2032,7 @@ app.get('/oauth/logout', noStore, async (req, res) => {
 app.get('/auth/oidc/login', authRateLimit, noStore, async (req, res) => {
   try {
     const loginHint = req.query.login_hint ? String(req.query.login_hint).trim() : '';
-    const authorizeUrl = await buildDashboardAuthorizeUrl(req, loginHint);
+    const authorizeUrl = await buildDashboardAuthorizeUrl(req, res, loginHint);
     return res.redirect(authorizeUrl);
   } catch (error) {
     return res.status(500).send(error.message || 'OIDC login init failed');
@@ -1450,7 +2075,7 @@ app.post('/auth/oidc/login/password', authRateLimit, noStore, requireTrustedOrig
   setSessionCookies(res, sessionId, csrfToken);
 
   try {
-    const authorizeUrl = await buildDashboardAuthorizeUrl(req, login.includes('@') ? login : '');
+    const authorizeUrl = await buildDashboardAuthorizeUrl(req, res, login.includes('@') ? login : '');
     return res.status(200).json({ authorizeUrl });
   } catch (error) {
     return res.status(500).send(error.message || 'OIDC login init failed');
@@ -1466,9 +2091,15 @@ app.get('/auth/oidc/callback', authRateLimit, noStore, async (req, res) => {
     return res.status(400).send('Missing code or state');
   }
 
-  const txState = unsealState(String(state), COOKIE_SIGNING_SECRET);
-  if (!txState || Date.now() - txState.createdAt > authCookieMaxAgeMs) {
+  const txCookie = req.signedCookies[oidcDashboardTxCookieName];
+  const txState = unsealState(String(txCookie || ''), COOKIE_SIGNING_SECRET);
+  if (!txState || Date.now() - Number(txState.createdAt || 0) > authCookieMaxAgeMs) {
+    res.clearCookie(oidcDashboardTxCookieName, cookieOptions(0));
     return res.status(400).send('Invalid or expired OIDC login transaction');
+  }
+  if (String(state) !== String(txState.state || '')) {
+    res.clearCookie(oidcDashboardTxCookieName, cookieOptions(0));
+    return res.status(400).send('OIDC state mismatch');
   }
 
   try {
@@ -1514,8 +2145,10 @@ app.get('/auth/oidc/callback', authRateLimit, noStore, async (req, res) => {
     });
 
     setSessionCookies(res, sessionId, csrfToken);
+    res.clearCookie(oidcDashboardTxCookieName, cookieOptions(0));
     return res.redirect(CLIENT_URL);
   } catch (callbackError) {
+    res.clearCookie(oidcDashboardTxCookieName, cookieOptions(0));
     logSecurityEvent('oidc_dashboard_login_failed', {
       error: callbackError.message,
       ip: req.ip
@@ -1805,7 +2438,7 @@ app.post('/auth/user/login', authRateLimit, noStore, requireTrustedOrigin, async
   let validUser = null;
   const normalizedEmail = String(email || '').trim().toLowerCase();
 
-  if (normalizedEmail === 'demo' && password === 'Demo') {
+  if (allowDemoLogin && normalizedEmail === 'demo' && password === 'Demo') {
     validUser = {
       id: 'demo-user-id',
       role: 'user',
@@ -2372,6 +3005,11 @@ app.post('/auth/logout', noStore, requireTrustedOrigin, async (req, res, next) =
     }
 
     if (sessionId) {
+      if (session?.user?.sub) {
+        await clearOidcConsent({
+          userSub: session.user.sub
+        });
+      }
       await deleteSession(sessionId);
     }
     res.clearCookie('sid', cookieOptions(0));
@@ -2387,6 +3025,8 @@ app.post('/auth/logout', noStore, requireTrustedOrigin, async (req, res, next) =
     return next(error);
   }
 });
+
+app.use('/api', requireDpopForProtectedApis);
 
 app.get('/api/protected', noStore, requireAuth, (req, res) => {
   return res.json({

@@ -136,6 +136,8 @@ export async function issueTokenSet({
   user,
   scope,
   nonce,
+  cnf = null,
+  tokenType = 'Bearer',
   includeRefreshToken = false,
   refreshTokenValue = null,
   familyId = null,
@@ -156,7 +158,8 @@ export async function issueTokenSet({
     user,
     clientId: audience,
     scope,
-    familyId
+    familyId,
+    cnf
   });
 
   const idTokenClaims = {
@@ -187,12 +190,15 @@ export async function issueTokenSet({
     .sign(privateKey);
 
   const tokenSet = {
-    token_type: 'Bearer',
+    token_type: tokenType,
     access_token: accessToken,
     expires_in: accessMetadata.expiresIn,
     scope,
     id_token: idToken
   };
+  if (cnf && typeof cnf === 'object') {
+    tokenSet.cnf = cnf;
+  }
 
   if (includeRefreshToken) {
     const refreshToken = refreshTokenValue || randomOpaqueToken(48);
@@ -203,6 +209,7 @@ export async function issueTokenSet({
       scope,
       familyId: familyId || undefined,
       parentToken: parentRefreshToken,
+      cnf,
       authTime,
       amr,
       acr
@@ -219,7 +226,9 @@ export async function exchangeAuthorizationCodeForTokens({
   clientId,
   redirectUri,
   codeVerifier,
-  issuer
+  issuer,
+  cnf = null,
+  tokenType = 'Bearer'
 }) {
   const codeRecord = await consumeAuthorizationCode({
     code,
@@ -248,6 +257,8 @@ export async function exchangeAuthorizationCodeForTokens({
     user: codeRecord.user,
     scope: codeRecord.scope,
     nonce: codeRecord.nonce,
+    cnf,
+    tokenType,
     includeRefreshToken,
     authTime: codeRecord.authTime,
     amr: codeRecord.amr || ['pwd'],
@@ -258,7 +269,9 @@ export async function exchangeAuthorizationCodeForTokens({
 export async function exchangeRefreshToken({
   refreshToken,
   clientId,
-  issuer
+  issuer,
+  cnf = null,
+  tokenType = 'Bearer'
 }) {
   const nextRefreshToken = randomOpaqueToken(48);
   const refreshUseResult = await useRefreshToken({
@@ -274,6 +287,17 @@ export async function exchangeRefreshToken({
   if (!refreshRecord) {
     throw new Error('Invalid refresh token');
   }
+  const existingCnf = refreshRecord.user?.cnf || null;
+  if (existingCnf?.jkt) {
+    if (!cnf?.jkt || cnf.jkt !== existingCnf.jkt) {
+      throw new Error('DPoP proof does not match refresh token binding');
+    }
+  }
+  if (existingCnf?.['x5t#S256']) {
+    if (!cnf?.['x5t#S256'] || cnf['x5t#S256'] !== existingCnf['x5t#S256']) {
+      throw new Error('mTLS certificate thumbprint does not match refresh token binding');
+    }
+  }
 
   const scopes = parseScope(refreshRecord.scope);
   const includeRefreshToken = scopes.includes('offline_access');
@@ -284,6 +308,8 @@ export async function exchangeRefreshToken({
     user: refreshRecord.user,
     scope: refreshRecord.scope,
     nonce: null,
+    cnf: existingCnf || cnf,
+    tokenType,
     includeRefreshToken,
     refreshTokenValue: nextRefreshToken,
     familyId: refreshRecord.familyId,
@@ -331,4 +357,21 @@ export async function introspectTokenValue(token) {
 
 export async function getJwksResponse() {
   return { keys: await getJwksKeys() };
+}
+
+export async function issueAuthorizationResponseJwt({
+  issuer,
+  audience,
+  payload = {}
+}) {
+  const signingKey = await ensureOidcSigningKey();
+  const privateKey = await importJWK(signingKey.privateJwk, 'RS256');
+  const now = Math.floor(Date.now() / 1000);
+  return new SignJWT(payload)
+    .setProtectedHeader({ alg: 'RS256', kid: signingKey.kid, typ: 'oauth-authz-resp+jwt' })
+    .setIssuer(issuer)
+    .setAudience(audience)
+    .setIssuedAt(now)
+    .setExpirationTime(now + 60)
+    .sign(privateKey);
 }

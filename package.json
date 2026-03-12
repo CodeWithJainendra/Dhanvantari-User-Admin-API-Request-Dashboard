@@ -1,0 +1,9 @@
+{
+  "name": "create-doctorsapp-oauth",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "create-doctorsapp-oauth": "scripts/create-oauth-app.mjs"
+  }
+}

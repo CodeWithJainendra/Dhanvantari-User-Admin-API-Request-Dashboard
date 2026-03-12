@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
+const STATE_TOKEN_VERSION = 'v2';
+const STATE_AAD = 'doctorsapp:oauth-state';
 
 function base64url(input) {
   return Buffer.from(input)
@@ -11,6 +13,10 @@ function base64url(input) {
 
 function signPayload(payload, secret) {
   return crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+}
+
+function deriveStateKey(secret) {
+  return crypto.createHash('sha256').update(String(secret || '')).digest();
 }
 
 function fromBase64Url(input) {
@@ -31,14 +37,40 @@ export function randomToken(size = 32) {
 }
 
 export function sealState(obj, secret) {
-  const payload = base64url(JSON.stringify(obj));
-  const sig = signPayload(payload, secret);
-  return `${payload}.${sig}`;
+  const iv = crypto.randomBytes(12);
+  const key = deriveStateKey(secret);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(STATE_AAD, 'utf8'));
+  const plaintext = Buffer.from(JSON.stringify(obj), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${STATE_TOKEN_VERSION}.${iv.toString('base64url')}.${encrypted.toString('base64url')}.${tag.toString('base64url')}`;
 }
 
 export function unsealState(token, secret) {
-  if (!token || !token.includes('.')) return null;
-  const [payload, sig] = token.split('.');
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+
+  if (parts.length === 4 && parts[0] === STATE_TOKEN_VERSION) {
+    const [, ivEncoded, payloadEncoded, tagEncoded] = parts;
+    if (!ivEncoded || !payloadEncoded || !tagEncoded) return null;
+    try {
+      const key = deriveStateKey(secret);
+      const iv = Buffer.from(ivEncoded, 'base64url');
+      const encrypted = Buffer.from(payloadEncoded, 'base64url');
+      const tag = Buffer.from(tagEncoded, 'base64url');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAAD(Buffer.from(STATE_AAD, 'utf8'));
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+      return JSON.parse(decrypted);
+    } catch {
+      return null;
+    }
+  }
+
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
   if (!payload || !sig) return null;
 
   const expectedSig = signPayload(payload, secret);

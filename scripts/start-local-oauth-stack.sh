@@ -7,6 +7,8 @@ mkdir -p "$RUNTIME_DIR"
 
 SERVER_DIR="$ROOT_DIR/server"
 CLIENT_DIR="$ROOT_DIR/client"
+SERVER_ENV_FILE="$SERVER_DIR/.env"
+SERVER_ENV_EXAMPLE="$SERVER_DIR/.env.example"
 
 SERVER_PORT="${SERVER_LOCAL_PORT:-4000}"
 CLIENT_PORT="${CLIENT_LOCAL_PORT:-5173}"
@@ -19,6 +21,7 @@ OIDC_REDIRECT_URI="${OIDC_REDIRECT_URI:-http://127.0.0.1:${CLIENT_PORT}/callback
 OIDC_SCOPE="${OIDC_SCOPE:-openid profile email offline_access}"
 AUTO_OPEN_LOGIN="${AUTO_OPEN_LOGIN:-true}"
 RESET_OAUTH_STACK="${RESET_OAUTH_STACK:-false}"
+GENERATED_ADMIN_PASSWORD=""
 
 SERVER_PID_FILE="$RUNTIME_DIR/local-server.pid"
 CLIENT_PID_FILE="$RUNTIME_DIR/local-client.pid"
@@ -30,6 +33,63 @@ require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "Missing required command: $1" >&2
     exit 1
+  fi
+}
+
+random_token() {
+  node -e "console.log(require('crypto').randomBytes(Number(process.argv[1] || 32)).toString('base64url'))" "${1:-32}"
+}
+
+random_admin_password() {
+  echo "Adm!$(random_token 12)9"
+}
+
+set_env_value() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+
+  if grep -qE "^${key}=" "$file"; then
+    awk -v k="$key" -v v="$value" 'BEGIN{FS=OFS=\"=\"} $1==k{$0=k\"=\"v}1' "$file" > "${file}.tmp"
+    mv "${file}.tmp" "$file"
+  else
+    printf "\n%s=%s\n" "$key" "$value" >> "$file"
+  fi
+}
+
+ensure_server_env() {
+  if [[ ! -f "$SERVER_ENV_FILE" ]]; then
+    if [[ ! -f "$SERVER_ENV_EXAMPLE" ]]; then
+      echo "Missing $SERVER_ENV_EXAMPLE" >&2
+      exit 1
+    fi
+
+    cp "$SERVER_ENV_EXAMPLE" "$SERVER_ENV_FILE"
+    GENERATED_ADMIN_PASSWORD="$(random_admin_password)"
+    set_env_value "$SERVER_ENV_FILE" "COOKIE_SIGNING_SECRET" "$(random_token 48)"
+    set_env_value "$SERVER_ENV_FILE" "FACE_AUTH_CALLBACK_SECRET" "$(random_token 24)"
+    set_env_value "$SERVER_ENV_FILE" "ADMIN_DEFAULT_PASSWORD" "$GENERATED_ADMIN_PASSWORD"
+    set_env_value "$SERVER_ENV_FILE" "STRICT_SESSION_BINDING" "true"
+    set_env_value "$SERVER_ENV_FILE" "ALLOW_DEMO_LOGIN" "false"
+  fi
+
+  local signing_secret
+  signing_secret="$(grep -E '^COOKIE_SIGNING_SECRET=' "$SERVER_ENV_FILE" | head -n1 | cut -d'=' -f2- || true)"
+  if [[ -z "$signing_secret" || "$signing_secret" == "change-me-to-a-long-random-string" ]]; then
+    set_env_value "$SERVER_ENV_FILE" "COOKIE_SIGNING_SECRET" "$(random_token 48)"
+  fi
+
+  if ! grep -qE '^STRICT_SESSION_BINDING=' "$SERVER_ENV_FILE"; then
+    set_env_value "$SERVER_ENV_FILE" "STRICT_SESSION_BINDING" "true"
+  fi
+  if ! grep -qE '^ALLOW_DEMO_LOGIN=' "$SERVER_ENV_FILE"; then
+    set_env_value "$SERVER_ENV_FILE" "ALLOW_DEMO_LOGIN" "false"
+  fi
+
+  local face_callback_secret
+  face_callback_secret="$(grep -E '^FACE_AUTH_CALLBACK_SECRET=' "$SERVER_ENV_FILE" | head -n1 | cut -d'=' -f2- || true)"
+  if [[ -z "$face_callback_secret" ]]; then
+    set_env_value "$SERVER_ENV_FILE" "FACE_AUTH_CALLBACK_SECRET" "$(random_token 24)"
   fi
 }
 
@@ -217,10 +277,12 @@ JSON
 
 require_cmd npm
 require_cmd curl
+require_cmd node
 
 stop_from_pid_file "$CLIENT_PID_FILE"
 stop_from_pid_file "$SERVER_PID_FILE"
 
+ensure_server_env
 ensure_postgres_service
 require_cmd psql
 require_cmd createdb
@@ -240,6 +302,9 @@ echo "Backend: http://127.0.0.1:${SERVER_PORT}"
 echo "Client:  http://127.0.0.1:${CLIENT_PORT}"
 echo "OAuth Login URL: ${AUTHORIZE_URL}"
 echo "Summary: ${SUMMARY_JSON}"
+if [[ -n "$GENERATED_ADMIN_PASSWORD" ]]; then
+  echo "Generated admin credentials -> username: Admin | password: ${GENERATED_ADMIN_PASSWORD}"
+fi
 echo "Logs:"
 echo "  - ${SERVER_LOG}"
 echo "  - ${CLIENT_LOG}"

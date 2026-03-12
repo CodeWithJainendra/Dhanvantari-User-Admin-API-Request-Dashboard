@@ -327,6 +327,46 @@ export async function saveOidcConsent({ userSub, clientId, scopes = [] }) {
   return true;
 }
 
+export async function clearOidcConsent({ userSub, clientId = null }) {
+  const normalizedUserSub = String(userSub || '').trim();
+  const normalizedClientId = clientId ? String(clientId).trim() : null;
+  if (!normalizedUserSub) return 0;
+
+  if (!isPostgresMode()) {
+    let deletedCount = 0;
+    updateDb((db) => {
+      const entries = Object.entries(db.oidcConsents || {});
+      for (const [key, record] of entries) {
+        if (!record || String(record.userSub || '').trim() !== normalizedUserSub) {
+          continue;
+        }
+        if (normalizedClientId && String(record.clientId || '').trim() !== normalizedClientId) {
+          continue;
+        }
+        delete db.oidcConsents[key];
+        deletedCount += 1;
+      }
+      return db;
+    });
+    return deletedCount;
+  }
+
+  const pool = await getDbPool();
+  if (normalizedClientId) {
+    const result = await pool.query(
+      'DELETE FROM oidc_consents WHERE user_sub = $1 AND client_id = $2',
+      [normalizedUserSub, normalizedClientId]
+    );
+    return result.rowCount || 0;
+  }
+
+  const result = await pool.query(
+    'DELETE FROM oidc_consents WHERE user_sub = $1',
+    [normalizedUserSub]
+  );
+  return result.rowCount || 0;
+}
+
 export async function createAuthorizationCode({
   code,
   user,
@@ -544,13 +584,17 @@ export async function createAccessToken({
   user,
   clientId,
   scope,
-  familyId = null
+  familyId = null,
+  cnf = null
 }) {
   const tokenHash = hashSecret(token);
   const now = nowMs();
   const record = {
     tokenHash,
-    user: sanitizeUser(user),
+    user: {
+      ...sanitizeUser(user),
+      ...(cnf && typeof cnf === 'object' ? { cnf } : {})
+    },
     clientId,
     scope,
     familyId,
@@ -669,6 +713,7 @@ export async function createRefreshToken({
   user,
   clientId,
   scope,
+  cnf = null,
   familyId = crypto.randomUUID(),
   parentToken = null,
   authTime = Math.floor(Date.now() / 1000),
@@ -680,7 +725,10 @@ export async function createRefreshToken({
   const now = nowMs();
   const record = {
     tokenHash,
-    user: sanitizeUser(user),
+    user: {
+      ...sanitizeUser(user),
+      ...(cnf && typeof cnf === 'object' ? { cnf } : {})
+    },
     clientId,
     scope,
     authTime,
@@ -1016,7 +1064,8 @@ export async function introspectToken(token) {
         sub: access.user.sub,
         client_id: access.clientId,
         scope: access.scope,
-        exp: Math.floor(access.expiresAt / 1000)
+        exp: Math.floor(access.expiresAt / 1000),
+        ...(access.user?.cnf ? { cnf: access.user.cnf } : {})
       };
     }
 
@@ -1028,7 +1077,8 @@ export async function introspectToken(token) {
         sub: refresh.user.sub,
         client_id: refresh.clientId,
         scope: refresh.scope,
-        exp: Math.floor(refresh.expiresAt / 1000)
+        exp: Math.floor(refresh.expiresAt / 1000),
+        ...(refresh.user?.cnf ? { cnf: refresh.user.cnf } : {})
       };
     }
 
@@ -1051,7 +1101,8 @@ export async function introspectToken(token) {
       sub: row.user_json?.sub || null,
       client_id: row.client_id,
       scope: row.scope,
-      exp: Math.floor(Number(row.expires_at_ms) / 1000)
+      exp: Math.floor(Number(row.expires_at_ms) / 1000),
+      ...(row.user_json?.cnf ? { cnf: row.user_json.cnf } : {})
     };
   }
 
@@ -1069,7 +1120,8 @@ export async function introspectToken(token) {
       sub: row.user_json?.sub || null,
       client_id: row.client_id,
       scope: row.scope,
-      exp: Math.floor(Number(row.expires_at_ms) / 1000)
+      exp: Math.floor(Number(row.expires_at_ms) / 1000),
+      ...(row.user_json?.cnf ? { cnf: row.user_json.cnf } : {})
     };
   }
 

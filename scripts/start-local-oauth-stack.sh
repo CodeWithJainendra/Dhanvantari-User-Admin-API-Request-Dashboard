@@ -12,6 +12,9 @@ SERVER_ENV_EXAMPLE="$SERVER_DIR/.env.example"
 
 SERVER_PORT="${SERVER_LOCAL_PORT:-4000}"
 CLIENT_PORT="${CLIENT_LOCAL_PORT:-5173}"
+SERVER_NPM_SCRIPT="${SERVER_NPM_SCRIPT:-start}"
+LOCAL_DB_MODE="${LOCAL_DB_MODE:-postgres}" # postgres|file|auto
+ALLOW_INSECURE_FILE_FALLBACK="${ALLOW_INSECURE_FILE_FALLBACK:-false}"
 DB_PORT="${PGPORT:-5432}"
 DB_HOST="${PGHOST:-127.0.0.1}"
 DB_USER="${PGUSER:-$USER}"
@@ -28,6 +31,9 @@ CLIENT_PID_FILE="$RUNTIME_DIR/local-client.pid"
 SERVER_LOG="$RUNTIME_DIR/local-server.log"
 CLIENT_LOG="$RUNTIME_DIR/local-client.log"
 SUMMARY_JSON="$RUNTIME_DIR/local-stack.json"
+ENCRYPTION_KEYS_FILE="$RUNTIME_DIR/app-encryption.keys"
+EFFECTIVE_DB_MODE="file"
+DATABASE_URL=""
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -50,7 +56,7 @@ set_env_value() {
   local value="$3"
 
   if grep -qE "^${key}=" "$file"; then
-    awk -v k="$key" -v v="$value" 'BEGIN{FS=OFS=\"=\"} $1==k{$0=k\"=\"v}1' "$file" > "${file}.tmp"
+    awk -v k="$key" -v v="$value" 'BEGIN{FS=OFS="="} $1==k{$0=k"="v}1' "$file" > "${file}.tmp"
     mv "${file}.tmp" "$file"
   else
     printf "\n%s=%s\n" "$key" "$value" >> "$file"
@@ -58,6 +64,11 @@ set_env_value() {
 }
 
 ensure_server_env() {
+  if [[ ! -f "$ENCRYPTION_KEYS_FILE" ]]; then
+    printf "local-v1:%s\n" "$(node -e "console.log(require('crypto').randomBytes(32).toString('base64'))")" > "$ENCRYPTION_KEYS_FILE"
+    chmod 600 "$ENCRYPTION_KEYS_FILE" 2>/dev/null || true
+  fi
+
   if [[ ! -f "$SERVER_ENV_FILE" ]]; then
     if [[ ! -f "$SERVER_ENV_EXAMPLE" ]]; then
       echo "Missing $SERVER_ENV_EXAMPLE" >&2
@@ -68,6 +79,7 @@ ensure_server_env() {
     GENERATED_ADMIN_PASSWORD="$(random_admin_password)"
     set_env_value "$SERVER_ENV_FILE" "COOKIE_SIGNING_SECRET" "$(random_token 48)"
     set_env_value "$SERVER_ENV_FILE" "FACE_AUTH_CALLBACK_SECRET" "$(random_token 24)"
+    set_env_value "$SERVER_ENV_FILE" "APP_ENCRYPTION_KEYS_FILE" "$ENCRYPTION_KEYS_FILE"
     set_env_value "$SERVER_ENV_FILE" "ADMIN_DEFAULT_PASSWORD" "$GENERATED_ADMIN_PASSWORD"
     set_env_value "$SERVER_ENV_FILE" "STRICT_SESSION_BINDING" "true"
     set_env_value "$SERVER_ENV_FILE" "ALLOW_DEMO_LOGIN" "false"
@@ -85,11 +97,26 @@ ensure_server_env() {
   if ! grep -qE '^ALLOW_DEMO_LOGIN=' "$SERVER_ENV_FILE"; then
     set_env_value "$SERVER_ENV_FILE" "ALLOW_DEMO_LOGIN" "false"
   fi
+  if ! grep -qE '^OIDC_REQUIRE_DPOP_NONCE=' "$SERVER_ENV_FILE"; then
+    set_env_value "$SERVER_ENV_FILE" "OIDC_REQUIRE_DPOP_NONCE" "true"
+  fi
+  if ! grep -qE '^AUDIT_STDOUT_ENABLED=' "$SERVER_ENV_FILE"; then
+    set_env_value "$SERVER_ENV_FILE" "AUDIT_STDOUT_ENABLED" "false"
+  fi
+  if ! grep -qE '^DB_SSL_MODE=' "$SERVER_ENV_FILE"; then
+    set_env_value "$SERVER_ENV_FILE" "DB_SSL_MODE" "disable"
+  fi
 
   local face_callback_secret
   face_callback_secret="$(grep -E '^FACE_AUTH_CALLBACK_SECRET=' "$SERVER_ENV_FILE" | head -n1 | cut -d'=' -f2- || true)"
   if [[ -z "$face_callback_secret" ]]; then
     set_env_value "$SERVER_ENV_FILE" "FACE_AUTH_CALLBACK_SECRET" "$(random_token 24)"
+  fi
+
+  local app_encryption_keys_file
+  app_encryption_keys_file="$(grep -E '^APP_ENCRYPTION_KEYS_FILE=' "$SERVER_ENV_FILE" | head -n1 | cut -d'=' -f2- || true)"
+  if [[ -z "$app_encryption_keys_file" ]]; then
+    set_env_value "$SERVER_ENV_FILE" "APP_ENCRYPTION_KEYS_FILE" "$ENCRYPTION_KEYS_FILE"
   fi
 }
 
@@ -98,7 +125,8 @@ stop_from_pid_file() {
   if [[ -f "$pid_file" ]]; then
     local pid
     pid="$(cat "$pid_file" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1; then
+    # Never signal pid 0 (current process group) or invalid/non-numeric values.
+    if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] && kill -0 "$pid" >/dev/null 2>&1; then
       kill "$pid" >/dev/null 2>&1 || true
       sleep 0.5
       if kill -0 "$pid" >/dev/null 2>&1; then
@@ -106,6 +134,27 @@ stop_from_pid_file() {
       fi
     fi
     rm -f "$pid_file"
+  fi
+}
+
+free_port() {
+  local port="$1"
+  local pids
+  pids="$(lsof -ti "tcp:${port}" -sTCP:LISTEN 2>/dev/null || true)"
+  if [[ -z "$pids" ]]; then
+    return 0
+  fi
+
+  for pid in $pids; do
+    kill "$pid" >/dev/null 2>&1 || true
+  done
+  sleep 0.5
+
+  pids="$(lsof -ti "tcp:${port}" -sTCP:LISTEN 2>/dev/null || true)"
+  if [[ -n "$pids" ]]; then
+    for pid in $pids; do
+      kill -9 "$pid" >/dev/null 2>&1 || true
+    done
   fi
 }
 
@@ -125,28 +174,6 @@ wait_for_http() {
   exit 1
 }
 
-urlencode() {
-  node -e "console.log(encodeURIComponent(process.argv[1]))" "$1"
-}
-
-build_authorize_url() {
-  local verifier
-  local challenge
-  local state
-  local nonce
-  verifier="$(node -e "console.log(require('crypto').randomBytes(64).toString('base64url'))")"
-  challenge="$(node -e "console.log(require('crypto').createHash('sha256').update(process.argv[1]).digest('base64url'))" "$verifier")"
-  state="$(node -e "console.log(require('crypto').randomBytes(16).toString('hex'))")"
-  nonce="$(node -e "console.log(require('crypto').randomBytes(16).toString('hex'))")"
-
-  local encoded_redirect
-  local encoded_scope
-  encoded_redirect="$(urlencode "$OIDC_REDIRECT_URI")"
-  encoded_scope="$(urlencode "$OIDC_SCOPE")"
-
-  echo "http://127.0.0.1:${SERVER_PORT}/oauth/authorize?response_type=code&client_id=${OIDC_CLIENT_ID}&redirect_uri=${encoded_redirect}&scope=${encoded_scope}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256&nonce=${nonce}"
-}
-
 open_in_browser() {
   local url="$1"
   if [[ "$AUTO_OPEN_LOGIN" != "true" ]]; then
@@ -159,6 +186,14 @@ open_in_browser() {
   fi
   if command -v xdg-open >/dev/null 2>&1; then
     xdg-open "$url" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command "Start-Process '$url'" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if command -v cmd.exe >/dev/null 2>&1; then
+    cmd.exe /c start "" "$url" >/dev/null 2>&1 || true
     return 0
   fi
 }
@@ -183,15 +218,14 @@ ensure_postgres_service() {
     fi
 
     echo "Starting PostgreSQL service..."
-    brew services start postgresql@16 >/dev/null
+    brew services start postgresql@16 >/dev/null || true
     ensure_pg_binaries_in_path
   fi
 
-  require_cmd pg_isready
-  if ! pg_isready -h "$DB_HOST" -p "$DB_PORT" >/dev/null 2>&1; then
-    echo "PostgreSQL is not reachable at $DB_HOST:$DB_PORT" >&2
-    exit 1
+  if ! command -v pg_isready >/dev/null 2>&1; then
+    return 1
   fi
+  pg_isready -h "$DB_HOST" -p "$DB_PORT" >/dev/null 2>&1
 }
 
 ensure_database() {
@@ -231,22 +265,25 @@ migrate_and_import() {
 }
 
 start_backend() {
-  local database_url="postgres://${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
   rm -f "$SERVER_LOG"
-  (
+  nohup bash -lc "
     cd "$SERVER_DIR"
-    DB_MODE=postgres DATABASE_URL="$database_url" PORT="$SERVER_PORT" CLIENT_URL="http://127.0.0.1:${CLIENT_PORT}" npm run dev
-  ) >"$SERVER_LOG" 2>&1 &
+    if [[ "$EFFECTIVE_DB_MODE" == "postgres" ]]; then
+      DB_MODE=postgres DATABASE_URL="$DATABASE_URL" PORT="$SERVER_PORT" CLIENT_URL="http://127.0.0.1:${CLIENT_PORT}" npm run "$SERVER_NPM_SCRIPT"
+    else
+      DB_MODE=file PORT="$SERVER_PORT" CLIENT_URL="http://127.0.0.1:${CLIENT_PORT}" npm run "$SERVER_NPM_SCRIPT"
+    fi
+  " >"$SERVER_LOG" 2>&1 < /dev/null &
   echo $! > "$SERVER_PID_FILE"
   wait_for_http "http://127.0.0.1:${SERVER_PORT}/health" "Backend"
 }
 
 start_client() {
   rm -f "$CLIENT_LOG"
-  (
+  nohup bash -lc "
     cd "$CLIENT_DIR"
-    VITE_API_BASE_URL="http://127.0.0.1:${SERVER_PORT}" npm run dev -- --host 127.0.0.1 --port "$CLIENT_PORT"
-  ) >"$CLIENT_LOG" 2>&1 &
+    VITE_API_BASE_URL="http://127.0.0.1:${SERVER_PORT}" npm run dev -- --host 127.0.0.1 --port "$CLIENT_PORT" --strictPort
+  " >"$CLIENT_LOG" 2>&1 < /dev/null &
   echo $! > "$CLIENT_PID_FILE"
   wait_for_http "http://127.0.0.1:${CLIENT_PORT}" "Client"
 }
@@ -278,32 +315,64 @@ JSON
 require_cmd npm
 require_cmd curl
 require_cmd node
+require_cmd lsof
 
 stop_from_pid_file "$CLIENT_PID_FILE"
 stop_from_pid_file "$SERVER_PID_FILE"
+free_port "$SERVER_PORT"
+free_port "$CLIENT_PORT"
+# Defensive cleanup when a previous Vite run auto-shifted.
+free_port "$((CLIENT_PORT + 1))"
 
 ensure_server_env
-ensure_postgres_service
-require_cmd psql
-require_cmd createdb
 
 install_dependencies
-ensure_database
-migrate_and_import
+if [[ "$LOCAL_DB_MODE" == "file" ]]; then
+  EFFECTIVE_DB_MODE="file"
+elif [[ "$LOCAL_DB_MODE" == "postgres" ]]; then
+  if ensure_postgres_service; then
+    EFFECTIVE_DB_MODE="postgres"
+  else
+    echo "PostgreSQL is required but not reachable at $DB_HOST:$DB_PORT" >&2
+    exit 1
+  fi
+else
+  if ensure_postgres_service; then
+    EFFECTIVE_DB_MODE="postgres"
+  else
+    if [[ "$ALLOW_INSECURE_FILE_FALLBACK" == "true" ]]; then
+      EFFECTIVE_DB_MODE="file"
+      echo "PostgreSQL not reachable at $DB_HOST:$DB_PORT. Falling back to DB_MODE=file (ALLOW_INSECURE_FILE_FALLBACK=true)." >&2
+    else
+      echo "PostgreSQL not reachable at $DB_HOST:$DB_PORT. Refusing insecure DB_MODE=file fallback." >&2
+      echo "Set ALLOW_INSECURE_FILE_FALLBACK=true only if you explicitly want this fallback." >&2
+      exit 1
+    fi
+  fi
+fi
+
+if [[ "$EFFECTIVE_DB_MODE" == "postgres" ]]; then
+  require_cmd psql
+  require_cmd createdb
+  DATABASE_URL="postgres://${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
+  ensure_database
+  migrate_and_import
+fi
 start_backend
 start_client
 write_summary
 
-AUTHORIZE_URL="$(build_authorize_url)"
-open_in_browser "$AUTHORIZE_URL"
+POPUP_LAUNCH_URL="http://127.0.0.1:${SERVER_PORT}/auth/oidc/popup-launch"
+open_in_browser "$POPUP_LAUNCH_URL"
 
 echo "Local OAuth stack is up."
+echo "DB mode: ${EFFECTIVE_DB_MODE}"
 echo "Backend: http://127.0.0.1:${SERVER_PORT}"
 echo "Client:  http://127.0.0.1:${CLIENT_PORT}"
-echo "OAuth Login URL: ${AUTHORIZE_URL}"
+echo "OAuth Popup Launcher URL: ${POPUP_LAUNCH_URL}"
 echo "Summary: ${SUMMARY_JSON}"
 if [[ -n "$GENERATED_ADMIN_PASSWORD" ]]; then
-  echo "Generated admin credentials -> username: Admin | password: ${GENERATED_ADMIN_PASSWORD}"
+  echo "Generated admin password is saved in $SERVER_ENV_FILE (ADMIN_DEFAULT_PASSWORD)."
 fi
 echo "Logs:"
 echo "  - ${SERVER_LOG}"

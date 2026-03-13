@@ -128,6 +128,8 @@ function setEnvValue(content, key, value) {
 function writeServerEnv() {
   const envExamplePath = path.join(targetDir, 'server', '.env.example');
   const envPath = path.join(targetDir, 'server', '.env');
+  const runtimeDir = path.join(targetDir, '.runtime');
+  const encryptionKeysFile = path.join(runtimeDir, 'app-encryption.keys');
 
   if (!fs.existsSync(envExamplePath)) {
     fail(`Missing expected file: ${envExamplePath}`);
@@ -138,23 +140,23 @@ function writeServerEnv() {
 
   envContent = setEnvValue(envContent, 'COOKIE_SIGNING_SECRET', randomToken(48));
   envContent = setEnvValue(envContent, 'FACE_AUTH_CALLBACK_SECRET', randomToken(24));
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.writeFileSync(encryptionKeysFile, `local-v1:${crypto.randomBytes(32).toString('base64')}\n`, { mode: 0o600 });
+  envContent = setEnvValue(envContent, 'APP_ENCRYPTION_KEYS_FILE', encryptionKeysFile);
   envContent = setEnvValue(envContent, 'ADMIN_DEFAULT_PASSWORD', generatedAdminPassword);
   envContent = setEnvValue(envContent, 'STRICT_SESSION_BINDING', 'true');
   envContent = setEnvValue(envContent, 'ALLOW_DEMO_LOGIN', 'false');
 
   fs.writeFileSync(envPath, envContent, 'utf8');
 
-  const runtimeDir = path.join(targetDir, '.runtime');
-  fs.mkdirSync(runtimeDir, { recursive: true });
   const summaryPath = path.join(runtimeDir, 'bootstrap-summary.json');
   fs.writeFileSync(summaryPath, JSON.stringify({
     generatedAt: new Date().toISOString(),
     serverEnv: envPath,
-    adminUsername: 'Admin',
-    adminPassword: generatedAdminPassword
+    adminUsername: 'Admin'
   }, null, 2));
 
-  return { adminPassword: generatedAdminPassword, summaryPath };
+  return { summaryPath };
 }
 
 function printNextSteps(summary) {
@@ -162,7 +164,7 @@ function printNextSteps(summary) {
   console.log('OAuth app scaffold created successfully.');
   console.log(`Location: ${targetDir}`);
   console.log(`Admin username: Admin`);
-  console.log(`Admin password: ${summary.adminPassword}`);
+  console.log(`Admin password: stored in ${path.join(targetDir, 'server', '.env')} as ADMIN_DEFAULT_PASSWORD`);
   console.log(`Credentials summary: ${summary.summaryPath}`);
   console.log('');
 

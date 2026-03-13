@@ -428,7 +428,8 @@ function publicRequestRecord(record) {
     createdAt: record.createdAt,
     resolvedAt: record.resolvedAt || null,
     resolvedBy: record.resolvedBy || null,
-    note: record.note || null
+    note: record.note || null,
+    resolutionNote: record.resolutionNote || null
   };
 }
 
@@ -740,7 +741,7 @@ function resolveRequest(requestId, adminUserSub, status, resolutionNote = null) 
     request.resolvedAt = now;
     request.resolvedBy = adminUserSub || 'admin';
     request.updatedAt = now;
-    request.note = resolutionNote ? String(resolutionNote).trim().slice(0, 300) : request.note;
+    request.resolutionNote = resolutionNote ? String(resolutionNote).trim().slice(0, 300) : null;
 
     if (status === 'approved') {
       const userSub = request.userSub;

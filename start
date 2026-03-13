@@ -2,4 +2,30 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-exec "$ROOT_DIR/scripts/start-local-oauth-stack.sh" "$@"
+CLOUDFLARE_SCRIPT="$ROOT_DIR/scripts/start-cloudflare-stack.sh"
+LOCAL_SCRIPT="$ROOT_DIR/scripts/start-local-oauth-stack.sh"
+
+MODE="${START_MODE:-auto}"
+
+run_cloudflare() {
+  AUTO_FIX_DNS="${AUTO_FIX_DNS:-true}" "$CLOUDFLARE_SCRIPT" "$@"
+}
+
+run_local() {
+  "$LOCAL_SCRIPT" "$@"
+}
+
+if [[ "$MODE" == "cloudflare" ]]; then
+  exec "$CLOUDFLARE_SCRIPT" "$@"
+fi
+
+if [[ "$MODE" == "local" ]]; then
+  exec "$LOCAL_SCRIPT" "$@"
+fi
+
+if run_cloudflare "$@"; then
+  exit 0
+fi
+
+echo "Cloudflare start failed. Falling back to local stack..." >&2
+exec "$LOCAL_SCRIPT" "$@"

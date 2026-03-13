@@ -16,6 +16,16 @@ import {
   useRefreshToken
 } from './oidcStore.js';
 
+const OIDC_SIGNER_MODE = String(process.env.OIDC_SIGNER_MODE || 'local').trim().toLowerCase();
+const REMOTE_SIGNER_URL = String(process.env.OIDC_REMOTE_SIGNER_URL || '').trim();
+const REMOTE_JWKS_JSON = String(process.env.OIDC_REMOTE_JWKS_JSON || '').trim();
+const REMOTE_JWKS_URL = String(process.env.OIDC_REMOTE_JWKS_URL || '').trim();
+const REMOTE_ACTIVE_KID = String(process.env.OIDC_REMOTE_ACTIVE_KID || '').trim();
+let remoteJwksCache = {
+  expiresAt: 0,
+  keys: null
+};
+
 export function randomOpaqueToken(size = 32) {
   return crypto.randomBytes(size).toString('base64url');
 }
@@ -40,7 +50,144 @@ function accessTokenHashClaim(accessToken) {
   return digest.subarray(0, digest.length / 2).toString('base64url');
 }
 
+function remoteSignerEnabled() {
+  return OIDC_SIGNER_MODE === 'remote';
+}
+
+async function loadRemoteJwksKeys() {
+  if (REMOTE_JWKS_JSON) {
+    const parsed = JSON.parse(REMOTE_JWKS_JSON);
+    if (!parsed?.keys || !Array.isArray(parsed.keys)) {
+      throw new Error('OIDC_REMOTE_JWKS_JSON must contain {"keys":[...]}');
+    }
+    return parsed.keys;
+  }
+
+  if (REMOTE_JWKS_URL) {
+    if (remoteJwksCache.keys && remoteJwksCache.expiresAt > Date.now()) {
+      return remoteJwksCache.keys;
+    }
+    const response = await fetch(REMOTE_JWKS_URL, {
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) {
+      throw new Error(`Remote JWKS fetch failed (${response.status})`);
+    }
+    const payload = await response.json();
+    if (!payload?.keys || !Array.isArray(payload.keys)) {
+      throw new Error('Remote JWKS response is invalid');
+    }
+    remoteJwksCache = {
+      keys: payload.keys,
+      expiresAt: Date.now() + (5 * 60 * 1000)
+    };
+    return payload.keys;
+  }
+
+  throw new Error('Remote signer mode requires OIDC_REMOTE_JWKS_JSON or OIDC_REMOTE_JWKS_URL');
+}
+
+async function getRemoteSigningMetadata() {
+  const keys = await loadRemoteJwksKeys();
+  const selected = REMOTE_ACTIVE_KID
+    ? keys.find((key) => key?.kid === REMOTE_ACTIVE_KID)
+    : keys.find((key) => key?.kid) || keys[0];
+  if (!selected?.kid) {
+    throw new Error('Remote JWKS does not contain a usable key with kid');
+  }
+  return {
+    kid: selected.kid,
+    publicJwk: selected
+  };
+}
+
+async function signWithRemoteSigner({ payload, issuer, audience, subject = null, expiresInSec = 300, typ = 'JWT', kid }) {
+  if (!REMOTE_SIGNER_URL) {
+    throw new Error('OIDC_REMOTE_SIGNER_URL is required in remote signer mode');
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const body = {
+    payload,
+    header: {
+      alg: 'RS256',
+      kid,
+      typ
+    },
+    registeredClaims: {
+      iss: issuer,
+      aud: audience,
+      iat: now,
+      exp: now + expiresInSec,
+      ...(subject ? { sub: subject } : {})
+    }
+  };
+  const response = await fetch(REMOTE_SIGNER_URL, {
+    method: 'POST',
+    signal: AbortSignal.timeout(5000),
+    headers: {
+      'content-type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`Remote signer failed (${response.status}): ${text}`);
+  }
+  const result = await response.json();
+  if (!result?.jwt || typeof result.jwt !== 'string') {
+    throw new Error('Remote signer response must include jwt');
+  }
+  return result.jwt;
+}
+
+async function signOidcJwt({ payload, issuer, audience, subject = null, expiresInSec = 300, typ = 'JWT' }) {
+  const signingKey = await ensureOidcSigningKey();
+  if (remoteSignerEnabled()) {
+    const aud = Array.isArray(audience) ? audience[0] : audience;
+    return signWithRemoteSigner({
+      payload,
+      issuer,
+      audience: aud,
+      subject,
+      expiresInSec,
+      typ,
+      kid: signingKey.kid
+    });
+  }
+
+  const privateKey = await importJWK(signingKey.privateJwk, 'RS256');
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = new SignJWT(payload)
+    .setProtectedHeader({
+      alg: 'RS256',
+      kid: signingKey.kid,
+      typ
+    })
+    .setIssuer(issuer)
+    .setAudience(audience)
+    .setIssuedAt(now)
+    .setExpirationTime(now + expiresInSec);
+  if (subject) {
+    jwt.setSubject(subject);
+  }
+  return jwt.sign(privateKey);
+}
+
+export function oidcSignerUsesLocalKeys() {
+  return !remoteSignerEnabled();
+}
+
 export async function ensureOidcSigningKey() {
+  if (remoteSignerEnabled()) {
+    const remote = await getRemoteSigningMetadata();
+    return {
+      kid: remote.kid,
+      privateJwk: null,
+      publicJwk: remote.publicJwk,
+      createdAt: new Date().toISOString()
+    };
+  }
+
   const existing = await getOidcSigningKey();
   if (existing?.privateJwk && existing?.publicJwk && existing?.kid) {
     return existing;
@@ -73,6 +220,9 @@ export async function ensureOidcSigningKey() {
 }
 
 export async function rotateOidcSigningKeyNow() {
+  if (remoteSignerEnabled()) {
+    throw new Error('Local signing key rotation is disabled when OIDC_SIGNER_MODE=remote');
+  }
   const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true });
   const privateJwk = await exportJWK(privateKey);
   const publicJwk = await exportJWK(publicKey);
@@ -147,10 +297,6 @@ export async function issueTokenSet({
   acr = 'urn:doctorsapp:acr:pwd'
 }) {
   const signingKey = await ensureOidcSigningKey();
-  const privateKey = await importJWK(signingKey.privateJwk, 'RS256');
-
-  const now = Math.floor(Date.now() / 1000);
-  const idTokenExp = now + (5 * 60);
 
   const accessToken = randomOpaqueToken(32);
   const accessMetadata = await createAccessToken({
@@ -176,18 +322,14 @@ export async function issueTokenSet({
     idTokenClaims.nonce = nonce;
   }
 
-  const idToken = await new SignJWT(idTokenClaims)
-    .setProtectedHeader({
-      alg: 'RS256',
-      kid: signingKey.kid,
-      typ: 'JWT'
-    })
-    .setIssuer(issuer)
-    .setAudience(audience)
-    .setIssuedAt(now)
-    .setExpirationTime(idTokenExp)
-    .setSubject(user.sub)
-    .sign(privateKey);
+  const idToken = await signOidcJwt({
+    payload: idTokenClaims,
+    issuer,
+    audience,
+    subject: user.sub,
+    expiresInSec: 5 * 60,
+    typ: 'JWT'
+  });
 
   const tokenSet = {
     token_type: tokenType,
@@ -356,6 +498,9 @@ export async function introspectTokenValue(token) {
 }
 
 export async function getJwksResponse() {
+  if (remoteSignerEnabled()) {
+    return { keys: await loadRemoteJwksKeys() };
+  }
   return { keys: await getJwksKeys() };
 }
 
@@ -364,14 +509,11 @@ export async function issueAuthorizationResponseJwt({
   audience,
   payload = {}
 }) {
-  const signingKey = await ensureOidcSigningKey();
-  const privateKey = await importJWK(signingKey.privateJwk, 'RS256');
-  const now = Math.floor(Date.now() / 1000);
-  return new SignJWT(payload)
-    .setProtectedHeader({ alg: 'RS256', kid: signingKey.kid, typ: 'oauth-authz-resp+jwt' })
-    .setIssuer(issuer)
-    .setAudience(audience)
-    .setIssuedAt(now)
-    .setExpirationTime(now + 60)
-    .sign(privateKey);
+  return signOidcJwt({
+    payload,
+    issuer,
+    audience,
+    expiresInSec: 60,
+    typ: 'oauth-authz-resp+jwt'
+  });
 }

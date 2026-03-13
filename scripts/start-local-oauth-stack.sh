@@ -14,7 +14,7 @@ SERVER_PORT="${SERVER_LOCAL_PORT:-4000}"
 CLIENT_PORT="${CLIENT_LOCAL_PORT:-5173}"
 SERVER_NPM_SCRIPT="${SERVER_NPM_SCRIPT:-start}"
 LOCAL_DB_MODE="${LOCAL_DB_MODE:-postgres}" # postgres|file|auto
-ALLOW_INSECURE_FILE_FALLBACK="${ALLOW_INSECURE_FILE_FALLBACK:-false}"
+ALLOW_INSECURE_FILE_FALLBACK="${ALLOW_INSECURE_FILE_FALLBACK:-true}"
 DB_PORT="${PGPORT:-5432}"
 DB_HOST="${PGHOST:-127.0.0.1}"
 DB_USER="${PGUSER:-$USER}"
@@ -257,10 +257,17 @@ migrate_and_import() {
     if [[ "$RESET_OAUTH_STACK" == "true" ]]; then
       import_args+=(--truncate)
     fi
-    (
-      cd "$SERVER_DIR"
-      DB_MODE=postgres DATABASE_URL="$database_url" DB_IMPORT_SOURCE="../data/app-db.json" npm run db:import-file -- "${import_args[@]}"
-    )
+    if [[ ${#import_args[@]} -gt 0 ]]; then
+      (
+        cd "$SERVER_DIR"
+        DB_MODE=postgres DATABASE_URL="$database_url" DB_IMPORT_SOURCE="../data/app-db.json" npm run db:import-file -- "${import_args[@]}"
+      )
+    else
+      (
+        cd "$SERVER_DIR"
+        DB_MODE=postgres DATABASE_URL="$database_url" DB_IMPORT_SOURCE="../data/app-db.json" npm run db:import-file
+      )
+    fi
   fi
 }
 

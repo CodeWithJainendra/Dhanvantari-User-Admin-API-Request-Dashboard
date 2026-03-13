@@ -29,6 +29,27 @@ React + Node.js based dashboard with built-in OAuth 2.0 / OpenID Connect support
 
 ## Quick Start
 
+### Install Anywhere In One Command
+
+```bash
+npx @cyrusdemon/doauth my-oauth --start
+```
+
+This scaffolds the full project, runs guided setup, installs dependencies, starts backend + frontend on free ports, and opens Super Admin panel.
+
+### One-command OAuth Setup (Recommended)
+
+```bash
+npm run setup:oauth
+```
+
+What this wizard does:
+- checks required tools and asks `Y/N` before installing missing ones
+- auto-selects free ports for backend/client
+- accepts DB URL, Redis URL, and multiple OAuth redirect URLs
+- applies secure OAuth defaults and starts the stack
+- can auto-open Super Admin panel (`/admin-login`)
+
 ### Server
 
 ```bash
@@ -53,9 +74,7 @@ Backend runs at `http://localhost:4000` and frontend at `http://localhost:5173`.
 - OAuth UI templates are currently defined in:
   - `server/src/index.js` (`/oauth/login` route HTML)
   - `server/src/index.js` (`renderConsentPage` function)
-- stores at-rest encryption key material in `.runtime/app-encryption.keys` and references it via `APP_ENCRYPTION_KEYS_FILE`
-- installs dependencies for `server` and `client`
-- optionally starts stack (`--start`) and opens login flow
+- Encryption key material is stored in `.runtime/app-encryption.keys` via `APP_ENCRYPTION_KEYS_FILE`
 
 Full clean recreate:
 

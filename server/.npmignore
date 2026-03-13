@@ -1,0 +1,7 @@
+.env
+.env.*
+data/
+tests/
+playwright.config.mjs
+*.log
+*.pid

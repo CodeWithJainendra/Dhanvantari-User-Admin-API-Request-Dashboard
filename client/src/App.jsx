@@ -33,6 +33,12 @@ const settingsDefaults = {
   dashboardDensity: 'comfortable'
 };
 
+const infraDefaults = {
+  databaseUrl: '',
+  redisUrl: '',
+  redirectUrisText: ''
+};
+
 function isAuthPath(pathname) {
   return Object.prototype.hasOwnProperty.call(authPathToTab, pathname);
 }
@@ -79,6 +85,10 @@ function App() {
 
   const [settingsForm, setSettingsForm] = useState(settingsDefaults);
   const [settingsLoading, setSettingsLoading] = useState(false);
+  const [infraForm, setInfraForm] = useState(infraDefaults);
+  const [infraBusy, setInfraBusy] = useState(false);
+  const [infraTesting, setInfraTesting] = useState(false);
+  const [infraTestResult, setInfraTestResult] = useState(null);
 
   const [apiCatalog, setApiCatalog] = useState([]);
   const [apiDocsLoading, setApiDocsLoading] = useState(false);
@@ -380,7 +390,10 @@ function App() {
   useEffect(() => {
     if (!me || appPath !== '/settings') return;
     loadSettings();
-  }, [me?.sub, appPath]);
+    if (isAdmin) {
+      loadInfrastructureConfig();
+    }
+  }, [me?.sub, appPath, isAdmin]);
 
   useEffect(() => {
     if (!me) return;
@@ -1029,6 +1042,79 @@ function App() {
       setError(err.message);
     } finally {
       setSettingsLoading(false);
+    }
+  }
+
+  function infraFormToPayload(current) {
+    return {
+      databaseUrl: String(current.databaseUrl || '').trim(),
+      redisUrl: String(current.redisUrl || '').trim(),
+      redirectUris: String(current.redirectUrisText || '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+    };
+  }
+
+  async function loadInfrastructureConfig() {
+    try {
+      const response = await apiFetch('/api/admin/infrastructure');
+      const data = await response.json();
+      const config = data?.config || {};
+      setInfraForm({
+        databaseUrl: config.databaseUrl || '',
+        redisUrl: config.redisUrl || '',
+        redirectUrisText: Array.isArray(config.redirectUris) ? config.redirectUris.join(', ') : ''
+      });
+      setInfraTestResult(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function testInfrastructureConfig() {
+    clearAlerts();
+    setInfraTesting(true);
+    setInfraTestResult(null);
+    try {
+      const payload = infraFormToPayload(infraForm);
+      const response = await apiFetch('/api/admin/infrastructure/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      setInfraTestResult(data?.tests || null);
+      setMessage('Infrastructure connectivity test completed.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setInfraTesting(false);
+    }
+  }
+
+  async function saveInfrastructureConfig() {
+    clearAlerts();
+    setInfraBusy(true);
+    try {
+      const payload = infraFormToPayload(infraForm);
+      const response = await apiFetch('/api/admin/infrastructure', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      const config = data?.config || {};
+      setInfraForm({
+        databaseUrl: config.databaseUrl || '',
+        redisUrl: config.redisUrl || '',
+        redirectUrisText: Array.isArray(config.redirectUris) ? config.redirectUris.join(', ') : ''
+      });
+      setMessage(data?.message || 'Infrastructure configuration saved.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setInfraBusy(false);
     }
   }
 
@@ -1747,6 +1833,88 @@ function App() {
                   </div>
                 </div>
               </div>
+
+              {isAdmin && (
+                <>
+                  <div className="settings-separator"></div>
+                  <div className="settings-section">
+                    <div className="section-info">
+                      <h4>Infrastructure Config</h4>
+                      <p>Connect Database, Redis, and OAuth redirect URLs for self-hosted deployments.</p>
+                    </div>
+                    <div className="section-content">
+                      <div className="form-group">
+                        <label>Database URL</label>
+                        <input
+                          className="input-pro"
+                          type="text"
+                          placeholder="postgres://user:pass@host:5432/dbname"
+                          value={infraForm.databaseUrl}
+                          onChange={(e) => setInfraForm((prev) => ({ ...prev, databaseUrl: e.target.value }))}
+                        />
+                      </div>
+
+                      <div className="form-group">
+                        <label>Redis URL</label>
+                        <input
+                          className="input-pro"
+                          type="text"
+                          placeholder="redis://host:6379"
+                          value={infraForm.redisUrl}
+                          onChange={(e) => setInfraForm((prev) => ({ ...prev, redisUrl: e.target.value }))}
+                        />
+                      </div>
+
+                      <div className="form-group">
+                        <label>OAuth Redirect URLs (comma separated)</label>
+                        <textarea
+                          className="input-pro"
+                          rows={4}
+                          placeholder="https://app.example.com/callback, http://127.0.0.1:5173/callback"
+                          value={infraForm.redirectUrisText}
+                          onChange={(e) => setInfraForm((prev) => ({ ...prev, redirectUrisText: e.target.value }))}
+                        />
+                        <span className="input-hint">These URLs are validated and synced with default OAuth client.</span>
+                      </div>
+
+                      <div className="settings-actions">
+                        <button
+                          className="btn"
+                          type="button"
+                          onClick={testInfrastructureConfig}
+                          disabled={infraTesting || infraBusy}
+                        >
+                          {infraTesting ? 'Testing...' : 'Test Connections'}
+                        </button>
+                        <button
+                          className="btn admin-btn"
+                          type="button"
+                          onClick={saveInfrastructureConfig}
+                          disabled={infraBusy || infraTesting}
+                        >
+                          {infraBusy ? 'Saving...' : 'Save Infrastructure'}
+                        </button>
+                      </div>
+
+                      {infraTestResult && (
+                        <div className="infra-results">
+                          <div className={`infra-result ${infraTestResult.database?.ok ? 'ok' : 'bad'}`}>
+                            <strong>Database:</strong> {infraTestResult.database?.message || 'Not tested'}
+                          </div>
+                          <div className={`infra-result ${infraTestResult.redis?.ok ? 'ok' : 'bad'}`}>
+                            <strong>Redis:</strong> {infraTestResult.redis?.message || 'Not tested'}
+                          </div>
+                          <div className={`infra-result ${infraTestResult.redirects?.ok ? 'ok' : 'bad'}`}>
+                            <strong>Redirects:</strong> {infraTestResult.redirects?.ok
+                              ? 'Redirect URI validation passed.'
+                              : 'Redirect URI validation failed. Check scheme/domain and try again.'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div className="settings-footer">
                 <button className="btn admin-btn save-btn" type="submit">Commit Preferences</button>

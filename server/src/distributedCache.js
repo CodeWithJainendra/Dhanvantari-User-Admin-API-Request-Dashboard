@@ -36,11 +36,20 @@ export function createDistributedCache({ namespace = DEFAULT_NAMESPACE } = {}) {
     }
     try {
       const { createClient } = await import('redis');
-      redisClient = createClient({ url: redisUrl });
+      redisClient = createClient({
+        url: redisUrl,
+        socket: {
+          connectTimeout: 4000,
+          reconnectStrategy: () => false
+        }
+      });
       redisClient.on('error', () => {
         redisReady = false;
       });
-      await redisClient.connect();
+      await Promise.race([
+        redisClient.connect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Redis connect timeout')), 5000))
+      ]);
       redisReady = true;
     } catch {
       redisClient = null;

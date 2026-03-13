@@ -1,5 +1,5 @@
 {
-  "name": "oauth-server",
+  "name": "shivam-oauth-server",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -24,6 +24,7 @@
     "helmet": "^7.1.0",
     "jose": "^5.9.6",
     "pg": "^8.19.0",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "redis": "^4.7.0"
   }
 }

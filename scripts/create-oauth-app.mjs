@@ -16,10 +16,10 @@ const values = argv.filter((item) => !item.startsWith('--'));
 const showHelp = flags.has('--help') || flags.has('-h');
 if (showHelp) {
   console.log([
-    'Usage: create-doctorsapp-oauth <target-directory> [--start] [--force] [--no-install]',
+    'Usage: doauth <target-directory> [--start] [--force] [--no-install]',
     '',
     'Options:',
-    '  --start       Start local OAuth stack after setup (opens login automatically)',
+    '  --start       Run interactive setup wizard and start full OAuth stack (opens Super Admin panel)',
     '  --force       Allow target directory if it already exists and is non-empty',
     '  --no-install  Skip npm install in server/client',
     '  --help        Show help'
@@ -28,7 +28,7 @@ if (showHelp) {
 }
 
 if (!values.length) {
-  console.error('Target directory is required. Example: create-doctorsapp-oauth my-oauth-app --start');
+  console.error('Target directory is required. Example: doauth my-oauth-app --start');
   process.exit(1);
 }
 
@@ -171,7 +171,7 @@ function printNextSteps(summary) {
   if (!shouldStart) {
     console.log('Next command:');
     console.log(`  cd ${targetDir}`);
-    console.log('  ./start');
+    console.log('  npm run setup:oauth');
   }
 }
 
@@ -194,5 +194,5 @@ if (shouldInstall) {
 printNextSteps(summary);
 
 if (shouldStart) {
-  run('bash', ['./start'], targetDir);
+  run('npm', ['run', 'setup:oauth'], targetDir);
 }

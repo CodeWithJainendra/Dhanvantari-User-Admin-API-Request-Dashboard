@@ -808,6 +808,66 @@ body {
 .settings-actions {
   display: flex;
   justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.settings-actions .btn {
+  min-width: 170px;
+}
+
+.input-pro[type='text'],
+textarea.input-pro {
+  width: 100%;
+}
+
+textarea.input-pro {
+  min-height: 112px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.infra-results {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.infra-result {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text-main);
+  font-size: 0.82rem;
+  padding: 10px 12px;
+  line-height: 1.4;
+}
+
+.infra-result strong {
+  font-weight: 700;
+}
+
+.infra-result.ok {
+  border-color: #16a34a;
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.infra-result.bad {
+  border-color: #dc2626;
+  background: rgba(239, 68, 68, 0.08);
+}
+
+@media (max-width: 520px) {
+  .settings-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .settings-actions .btn {
+    width: 100%;
+    min-width: 0;
+  }
 }
 
 .page-subtext {

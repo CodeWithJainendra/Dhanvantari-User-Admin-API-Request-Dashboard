@@ -91,6 +91,13 @@ import {
 } from './faceAuthStore.js';
 import { getUserSettings, saveUserSettings } from './settingsStore.js';
 import {
+  getInfrastructureConfig,
+  persistEnvConfig,
+  saveInfrastructureConfig,
+  testPostgresConnection,
+  testRedisConnection
+} from './infrastructureStore.js';
+import {
   getCatalogForUser,
   getOpenApiSpecForUser,
   createAccessRequest,
@@ -114,6 +121,7 @@ const app = express();
 
 const {
   PORT = 4000,
+  HOST = '127.0.0.1',
   NODE_ENV = 'development',
   CLIENT_URL,
   OAUTH_CLIENT_ID,
@@ -1431,7 +1439,6 @@ function renderConsentPage({
   const normalizedClientId = String(clientId || '').trim();
   const displayClientName = normalizedClientId.toLowerCase() === 'doctorsapp-web' ? 'CDIS' : normalizedClientId;
   const escapedClientName = htmlEscape(displayClientName);
-  const escapedRedirectUri = htmlEscape(String(redirectUri || ''));
   const escapedState = htmlEscape(state);
   const escapedConsentNonce = htmlEscape(consentNonce);
   const clientInitial = htmlEscape((displayClientName || 'A').charAt(0).toUpperCase());
@@ -1693,7 +1700,7 @@ function renderConsentPage({
           <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
         </svg>
         <strong>Redirect&nbsp;→&nbsp;</strong>
-        <span class="redirect-url">${escapedRedirectUri}</span>
+        <span class="redirect-url">Verified redirect destination</span>
       </div>
 
       <div class="perms-block">
@@ -3275,6 +3282,120 @@ app.post('/oauth/clients/:clientId/revoke', authRateLimit, oauthEndpointRateLimi
   return res.status(204).send();
 });
 
+app.get('/api/admin/infrastructure', noStore, requireAuth, requireRole('admin'), async (_req, res) => {
+  const saved = getInfrastructureConfig();
+  return res.status(200).json({
+    config: {
+      databaseUrl: saved.databaseUrl || process.env.DATABASE_URL || '',
+      redisUrl: saved.redisUrl || process.env.REDIS_URL || '',
+      redirectUris: saved.redirectUris?.length
+        ? saved.redirectUris
+        : (process.env.OIDC_REDIRECT_URIS || '')
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean),
+      updatedAt: saved.updatedAt || null
+    }
+  });
+});
+
+app.post('/api/admin/infrastructure/test', authRateLimit, noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, async (req, res) => {
+  const { databaseUrl = '', redisUrl = '', redirectUris = [] } = req.body || {};
+  const redirectValidationFailureMessage = 'Redirect URI validation failed. Check scheme/domain and try again.';
+
+  const [dbTest, redisTest] = await Promise.all([
+    databaseUrl ? testPostgresConnection(databaseUrl) : Promise.resolve({ ok: false, message: 'Skipped (empty DATABASE_URL)' }),
+    redisUrl ? testRedisConnection(redisUrl) : Promise.resolve({ ok: false, message: 'Skipped (empty REDIS_URL)' })
+  ]);
+
+  let redirectsValidation = { ok: true, message: 'Redirect URIs are valid' };
+  const checkedRedirects = Array.isArray(redirectUris) ? redirectUris : [];
+  if (checkedRedirects.length > 0) {
+    const validated = validateClientRedirectUris(checkedRedirects);
+    if (!validated.ok) {
+      redirectsValidation = { ok: false, message: redirectValidationFailureMessage };
+    }
+  }
+
+  return res.status(200).json({
+    tests: {
+      database: dbTest,
+      redis: redisTest,
+      redirects: redirectsValidation
+    }
+  });
+});
+
+app.post('/api/admin/infrastructure', authRateLimit, noStore, requireAuth, requireRole('admin'), requireTrustedOrigin, requireCsrf, async (req, res) => {
+  const { databaseUrl = '', redisUrl = '', redirectUris = [] } = req.body || {};
+  const redirectValidationFailureMessage = 'Redirect URI validation failed. Check scheme/domain and try again.';
+  const proposedRedirectUris = Array.isArray(redirectUris)
+    ? redirectUris.map((item) => String(item || '').trim()).filter(Boolean)
+    : [];
+
+  let nextRedirectUris = proposedRedirectUris;
+  if (nextRedirectUris.length === 0) {
+    const existing = getInfrastructureConfig();
+    const fallbackFromEnv = (process.env.OIDC_REDIRECT_URIS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    nextRedirectUris = existing.redirectUris?.length ? existing.redirectUris : fallbackFromEnv;
+  }
+
+  const validatedRedirectUris = validateClientRedirectUris(nextRedirectUris);
+  if (!validatedRedirectUris.ok) {
+    return res.status(400).json({ error: redirectValidationFailureMessage });
+  }
+
+  try {
+    const saved = saveInfrastructureConfig({
+      databaseUrl,
+      redisUrl,
+      redirectUris: validatedRedirectUris.uris
+    });
+
+    process.env.DATABASE_URL = saved.databaseUrl || '';
+    process.env.REDIS_URL = saved.redisUrl || '';
+    process.env.OIDC_REDIRECT_URIS = saved.redirectUris.join(',');
+
+    const currentDefaultClient = await getOidcClient(oidcDefaultClientId);
+    if (currentDefaultClient) {
+      const nextRedirectUris = Array.from(new Set([
+        ...(currentDefaultClient.redirectUris || []),
+        ...saved.redirectUris
+      ]));
+      await upsertOidcClient({
+        clientId: currentDefaultClient.clientId,
+        clientSecret: null,
+        redirectUris: nextRedirectUris,
+        allowedScopes: currentDefaultClient.allowedScopes || oidcDefaultAllowedScopes,
+        confidential: Boolean(currentDefaultClient.confidential)
+      });
+    }
+
+    const envPersist = persistEnvConfig(saved);
+    if (saved.redisUrl) {
+      try {
+        await distributedCache.init();
+      } catch {
+        // Keep in-memory if redis setup is not reachable yet.
+      }
+    }
+
+    return res.status(200).json({
+      config: saved,
+      message: envPersist.ok
+        ? 'Infrastructure saved. Redis is applied immediately if reachable. Restart recommended for DB-mode consistency.'
+        : `Infrastructure saved, but env persistence failed: ${envPersist.message}`
+    });
+  } catch (error) {
+    return res.status(400).json({
+      error: error.message || 'Failed to save infrastructure config'
+    });
+  }
+});
+
 app.post('/auth/admin/login', authRateLimit, noStore, requireTrustedOrigin, async (req, res) => {
   const { username, password } = req.body || {};
   const loginId = String(username || '').trim().toLowerCase();
@@ -4401,6 +4522,6 @@ app.use((error, req, res, _next) => {
   return res.status(500).json({ error: 'Internal server error' });
 });
 
-app.listen(PORT, () => {
-  console.log(`OAuth server listening on http://localhost:${PORT}`);
+app.listen(PORT, HOST, () => {
+  console.log(`OAuth server listening on http://${HOST}:${PORT}`);
 });

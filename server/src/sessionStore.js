@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
 import { readDb, updateDb } from './localDb.js';
 import { getDbPool } from './db/pool.js';
+import { decryptJsonValue, encryptJsonValue } from './cryptoEnvelope.js';
 
 const SESSION_TTL_MS = 1000 * 60 * 60 * 8;
+const MAX_CONCURRENT_SESSIONS_PER_USER = Math.max(1, Number(process.env.MAX_CONCURRENT_SESSIONS_PER_USER || 3));
+const SESSION_SENSITIVE_KEYS = ['accessToken', 'refreshToken', 'idTokenClaims'];
 
 function isPostgresMode() {
   return String(process.env.DB_MODE || 'file').trim().toLowerCase() === 'postgres';
@@ -32,15 +35,123 @@ function pruneExpiredSessions(sessions) {
   }
 }
 
+function sessionUserSub(record) {
+  return record?.user?.sub ? String(record.user.sub) : null;
+}
+
+function sessionSortTs(record) {
+  return Number(record?.lastSeenAt || record?.updatedAt || record?.createdAt || 0);
+}
+
+function encodeSessionForStorage(record) {
+  if (!record || typeof record !== 'object') {
+    return record;
+  }
+  const sensitive = {};
+  for (const key of SESSION_SENSITIVE_KEYS) {
+    if (record[key] !== undefined) {
+      sensitive[key] = record[key];
+    }
+  }
+  if (!Object.keys(sensitive).length) {
+    return record;
+  }
+  return {
+    ...record,
+    __enc_sensitive: encryptJsonValue(sensitive, 'session-sensitive'),
+    ...Object.fromEntries(SESSION_SENSITIVE_KEYS.map((key) => [key, undefined]))
+  };
+}
+
+function decodeSessionFromStorage(record) {
+  if (!record || typeof record !== 'object') {
+    return record;
+  }
+  if (!record.__enc_sensitive) {
+    return record;
+  }
+  const decrypted = decryptJsonValue(record.__enc_sensitive, 'session-sensitive');
+  const merged = { ...record, ...(decrypted && typeof decrypted === 'object' ? decrypted : {}) };
+  delete merged.__enc_sensitive;
+  return merged;
+}
+
+async function enforceSessionLimitForUser({ userSub, keepSessionId = null }) {
+  if (!userSub || MAX_CONCURRENT_SESSIONS_PER_USER < 1) {
+    return;
+  }
+
+  if (!isPostgresMode()) {
+    const db = readDb();
+    const entries = Object.entries(db.sessions || {})
+      .filter(([, record]) => sessionUserSub(record) === userSub && !record?.pendingOidc)
+      .sort((a, b) => sessionSortTs(b[1]) - sessionSortTs(a[1]));
+
+    const keep = new Set(entries.slice(0, MAX_CONCURRENT_SESSIONS_PER_USER).map(([id]) => id));
+    if (keepSessionId) {
+      keep.add(keepSessionId);
+    }
+
+    const staleIds = entries
+      .map(([id]) => id)
+      .filter((id) => !keep.has(id));
+
+    if (staleIds.length === 0) {
+      return;
+    }
+
+    updateDb((nextDb) => {
+      for (const staleId of staleIds) {
+        delete nextDb.sessions[staleId];
+      }
+      return nextDb;
+    });
+    return;
+  }
+
+  const pool = await getDbPool();
+  const result = await pool.query(
+    `SELECT id
+     FROM sessions_auth
+     WHERE session_json->'user'->>'sub' = $1
+       AND COALESCE((session_json->>'pendingOidc')::boolean, false) = false
+     ORDER BY COALESCE(
+       NULLIF(session_json->>'lastSeenAt', '')::bigint,
+       NULLIF(session_json->>'updatedAt', '')::bigint,
+       NULLIF(session_json->>'createdAt', '')::bigint,
+       0
+     ) DESC`,
+    [userSub]
+  );
+
+  const keep = new Set(result.rows.slice(0, MAX_CONCURRENT_SESSIONS_PER_USER).map((row) => row.id));
+  if (keepSessionId) {
+    keep.add(keepSessionId);
+  }
+
+  const staleIds = result.rows
+    .map((row) => row.id)
+    .filter((id) => !keep.has(id));
+
+  if (staleIds.length > 0) {
+    await pool.query('DELETE FROM sessions_auth WHERE id = ANY($1::text[])', [staleIds]);
+  }
+}
+
 export async function createSession(data, meta = {}) {
   const id = crypto.randomBytes(32).toString('base64url');
   const record = createSessionRecord(data, meta);
+  const persistedRecord = encodeSessionForStorage(record);
+  const userSub = sessionUserSub(record);
 
   if (!isPostgresMode()) {
     updateDb((db) => {
-      db.sessions[id] = record;
+      db.sessions[id] = persistedRecord;
       return db;
     });
+    if (userSub && !record.pendingOidc) {
+      await enforceSessionLimitForUser({ userSub, keepSessionId: id });
+    }
     return { id, csrfToken: record.csrfToken };
   }
 
@@ -48,8 +159,11 @@ export async function createSession(data, meta = {}) {
   await pool.query(
     `INSERT INTO sessions_auth (id, session_json, expires_at_ms)
      VALUES ($1, $2::jsonb, $3)`,
-    [id, JSON.stringify(record), record.expiresAt]
+    [id, JSON.stringify(persistedRecord), record.expiresAt]
   );
+  if (userSub && !record.pendingOidc) {
+    await enforceSessionLimitForUser({ userSub, keepSessionId: id });
+  }
 
   return { id, csrfToken: record.csrfToken };
 }
@@ -69,7 +183,7 @@ export async function getSession(id) {
       return null;
     }
 
-    return record;
+    return decodeSessionFromStorage(record);
   }
 
   const pool = await getDbPool();
@@ -86,7 +200,7 @@ export async function getSession(id) {
     await deleteSession(id);
     return null;
   }
-  return record;
+  return decodeSessionFromStorage(record);
 }
 
 export async function saveSession(id, session) {
@@ -95,19 +209,21 @@ export async function saveSession(id, session) {
   }
 
   if (!isPostgresMode()) {
+    const persistedSession = encodeSessionForStorage(session);
     updateDb((db) => {
-      db.sessions[id] = session;
+      db.sessions[id] = persistedSession;
       return db;
     });
     return;
   }
 
   const pool = await getDbPool();
+  const persistedSession = encodeSessionForStorage(session);
   await pool.query(
     `UPDATE sessions_auth
      SET session_json = $2::jsonb, expires_at_ms = $3
      WHERE id = $1`,
-    [id, JSON.stringify(session), Number(session.expiresAt || Date.now() + SESSION_TTL_MS)]
+    [id, JSON.stringify(persistedSession), Number(session.expiresAt || Date.now() + SESSION_TTL_MS)]
   );
 }
 

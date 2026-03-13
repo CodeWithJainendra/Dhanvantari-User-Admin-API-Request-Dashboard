@@ -15,8 +15,19 @@ export async function getDbPool() {
 
   if (!pool) {
     const { Pool } = await import('pg');
+    const sslMode = String(process.env.DB_SSL_MODE || '').trim().toLowerCase();
+    const sslRejectUnauthorized = String(process.env.DB_SSL_REJECT_UNAUTHORIZED || 'true').toLowerCase() !== 'false';
+    const isProduction = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+    const shouldUseSsl = sslMode === 'require' || sslMode === 'verify-full' || (isProduction && sslMode !== 'disable');
     pool = new Pool({
-      connectionString: process.env.DATABASE_URL
+      connectionString: process.env.DATABASE_URL,
+      ...(shouldUseSsl
+        ? {
+          ssl: {
+            rejectUnauthorized: sslRejectUnauthorized
+          }
+        }
+        : {})
     });
   }
 

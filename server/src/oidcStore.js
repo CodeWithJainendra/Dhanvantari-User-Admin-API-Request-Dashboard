@@ -1,12 +1,20 @@
 import crypto from 'node:crypto';
 import { readDb, updateDb } from './localDb.js';
 import { getDbPool } from './db/pool.js';
+import { decryptJsonValue, encryptJsonValue } from './cryptoEnvelope.js';
 
 const AUTH_CODE_TTL_MS = 60 * 1000;
 const ACCESS_TOKEN_TTL_MS = 10 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const RETIRED_KEY_GRACE_MS = 24 * 60 * 60 * 1000;
 const PAR_TTL_MS = 90 * 1000;
+const CLIENT_SECRET_HASH_VERSION = 'argon2id-v1';
+const CLIENT_SECRET_ARGON2_CONFIG = {
+  parallelism: 1,
+  tagLength: 32,
+  memory: 64 * 1024,
+  passes: 3
+};
 
 function isPostgresMode() {
   return String(process.env.DB_MODE || 'file').trim().toLowerCase() === 'postgres';
@@ -14,6 +22,48 @@ function isPostgresMode() {
 
 function hashSecret(secret) {
   return crypto.createHash('sha256').update(String(secret || '')).digest('base64url');
+}
+
+function argon2HashSecret(secret, nonce) {
+  return new Promise((resolve, reject) => {
+    crypto.argon2('argon2id', {
+      message: Buffer.from(String(secret || ''), 'utf8'),
+      nonce,
+      ...CLIENT_SECRET_ARGON2_CONFIG
+    }, (error, derivedKey) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(derivedKey.toString('base64'));
+    });
+  });
+}
+
+async function createClientSecretHash(secret) {
+  const nonce = crypto.randomBytes(16);
+  const hash = await argon2HashSecret(secret, nonce);
+  return `${CLIENT_SECRET_HASH_VERSION}$${nonce.toString('base64')}$${hash}`;
+}
+
+async function verifyClientSecretHash(storedHash, clientSecret) {
+  const normalizedStoredHash = String(storedHash || '');
+  const normalizedSecret = String(clientSecret || '');
+  if (!normalizedStoredHash || !normalizedSecret) {
+    return false;
+  }
+
+  if (normalizedStoredHash.startsWith(`${CLIENT_SECRET_HASH_VERSION}$`)) {
+    const [, nonceB64, expectedHash] = normalizedStoredHash.split('$');
+    if (!nonceB64 || !expectedHash) {
+      return false;
+    }
+    const computed = await argon2HashSecret(normalizedSecret, Buffer.from(nonceB64, 'base64'));
+    return computed === expectedHash;
+  }
+
+  // Backward compatibility for existing SHA-256 client_secret hashes.
+  return hashSecret(normalizedSecret) === normalizedStoredHash;
 }
 
 function nowIso() {
@@ -32,6 +82,32 @@ function sanitizeUser(user) {
     name: user.name || null,
     email: user.email || null,
     status: user.status || 'approved'
+  };
+}
+
+function encryptSigningKeyForStorage(signingKey) {
+  if (!signingKey || typeof signingKey !== 'object') {
+    return signingKey;
+  }
+  if (!signingKey.privateJwk) {
+    return signingKey;
+  }
+  return {
+    ...signingKey,
+    privateJwk: encryptJsonValue(signingKey.privateJwk, 'oidc-private-jwk')
+  };
+}
+
+function decryptSigningKeyFromStorage(signingKey) {
+  if (!signingKey || typeof signingKey !== 'object') {
+    return signingKey;
+  }
+  if (!signingKey.privateJwk) {
+    return signingKey;
+  }
+  return {
+    ...signingKey,
+    privateJwk: decryptJsonValue(signingKey.privateJwk, 'oidc-private-jwk')
   };
 }
 
@@ -101,7 +177,7 @@ export async function upsertOidcClient({
 
   const record = {
     clientId: normalizedClientId,
-    clientSecretHash: clientSecret ? hashSecret(clientSecret) : null,
+    clientSecretHash: clientSecret ? await createClientSecretHash(clientSecret) : null,
     redirectUris: Array.from(new Set(
       redirectUris
         .map((uri) => String(uri || '').trim())
@@ -203,6 +279,7 @@ export async function rotateOidcClientSecret(clientId, newSecret) {
     throw new Error('clientId and newSecret are required');
   }
 
+  const nextSecretHash = await createClientSecretHash(newSecret);
   if (!isPostgresMode()) {
     let updated = null;
     updateDb((db) => {
@@ -210,7 +287,7 @@ export async function rotateOidcClientSecret(clientId, newSecret) {
       if (!existing) return db;
       db.oidcClients[normalizedClientId] = {
         ...existing,
-        clientSecretHash: hashSecret(newSecret),
+        clientSecretHash: nextSecretHash,
         confidential: true,
         updatedAt: nowIso()
       };
@@ -237,7 +314,7 @@ export async function rotateOidcClientSecret(clientId, newSecret) {
          updated_at = $3::timestamptz
      WHERE client_id = $1
      RETURNING *`,
-    [normalizedClientId, hashSecret(newSecret), updatedAt]
+    [normalizedClientId, nextSecretHash, updatedAt]
   );
   if (!result.rowCount) return null;
   const row = result.rows[0];
@@ -269,14 +346,14 @@ export async function deleteOidcClient(clientId) {
   return result.rowCount > 0;
 }
 
-export function verifyClientSecret(client, clientSecret) {
+export async function verifyClientSecret(client, clientSecret) {
   if (!client?.confidential) {
     return true;
   }
   if (!client.clientSecretHash || !clientSecret) {
     return false;
   }
-  return hashSecret(clientSecret) === client.clientSecretHash;
+  return verifyClientSecretHash(client.clientSecretHash, clientSecret);
 }
 
 export async function hasOidcConsent({ userSub, clientId, requestedScopes = [] }) {
@@ -946,7 +1023,8 @@ export async function getOidcSigningKey() {
     if (!db.oidcSigningKeys.length || !db.oidcActiveSigningKid) {
       return null;
     }
-    return db.oidcSigningKeys.find((key) => key.kid === db.oidcActiveSigningKid) || null;
+    const stored = db.oidcSigningKeys.find((key) => key.kid === db.oidcActiveSigningKid) || null;
+    return stored ? decryptSigningKeyFromStorage(stored) : null;
   }
 
   const pool = await getDbPool();
@@ -956,7 +1034,7 @@ export async function getOidcSigningKey() {
   const keyResult = await pool.query('SELECT * FROM oidc_signing_keys WHERE kid = $1 LIMIT 1', [activeKid]);
   if (!keyResult.rowCount) return null;
   const row = keyResult.rows[0];
-  return {
+  return decryptSigningKeyFromStorage({
     kid: row.kid,
     privateJwk: row.private_jwk,
     publicJwk: row.public_jwk,
@@ -964,10 +1042,11 @@ export async function getOidcSigningKey() {
     activatedAt: row.activated_at_ms ? Number(row.activated_at_ms) : null,
     retireAt: row.retire_at_ms ? Number(row.retire_at_ms) : null,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at
-  };
+  });
 }
 
 export async function saveOidcSigningKey(signingKey) {
+  const storedSigningKey = encryptSigningKeyForStorage(signingKey);
   if (!isPostgresMode()) {
     updateDb((db) => {
       ensureSigningKeyDefaults(db);
@@ -984,7 +1063,7 @@ export async function saveOidcSigningKey(signingKey) {
       });
 
       const withMeta = {
-        ...signingKey,
+        ...storedSigningKey,
         status: 'active',
         activatedAt: now,
         retireAt: null
@@ -1018,10 +1097,10 @@ export async function saveOidcSigningKey(signingKey) {
         activated_at_ms = EXCLUDED.activated_at_ms,
         retire_at_ms = NULL,
         created_at = EXCLUDED.created_at`,
-    [signingKey.kid, JSON.stringify(signingKey.privateJwk), JSON.stringify(signingKey.publicJwk), now, signingKey.createdAt]
+    [storedSigningKey.kid, JSON.stringify(storedSigningKey.privateJwk), JSON.stringify(storedSigningKey.publicJwk), now, storedSigningKey.createdAt]
   );
 
-  await pool.query('UPDATE oidc_meta SET active_signing_kid = $1 WHERE id = 1', [signingKey.kid]);
+  await pool.query('UPDATE oidc_meta SET active_signing_kid = $1 WHERE id = 1', [storedSigningKey.kid]);
 }
 
 export async function rotateOidcSigningKey(nextSigningKey) {

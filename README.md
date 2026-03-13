@@ -1,43 +1,24 @@
-# Role-Based Dashboard App (React + Node)
+# Dhanvantari User/Admin API Request Dashboard
 
-This project now supports two dashboards:
+React + Node.js based dashboard with built-in OAuth 2.0 / OpenID Connect support.
 
-- Admin dashboard
-- User dashboard
+## Main Highlights
 
-## Auth modes
+- Separate Admin and User flows
+- Local auth + optional OAuth login integration
+- Built-in OIDC Authorization Server (Auth Code + PKCE)
+- Redesigned OAuth pages:
+  - Login UI (`/oauth/login`)
+  - Consent UI (`/oauth/consent`)
+- Strong security baseline (rate limits, CSRF/origin checks, signed cookies, audit logs)
+- Postgres-first storage with optional local file mode for dev
 
-### Local auth (default)
-- DB-seeded admin login on first run (defaults from `.env`):
-  - Username: `Admin`
-  - Password: value from `ADMIN_DEFAULT_PASSWORD`
-- User signup fields:
-  - name
-  - email
-  - phone
-  - city (optional)
-  - password
-  - Aadhaar OTP verification (required before signup submit)
-- User login with email + password.
-- Demo bypass login is disabled by default (`ALLOW_DEMO_LOGIN=false`).
+## Key OAuth/OIDC Endpoints
 
-### Optional OAuth (as a client/RP)
-OAuth endpoints are still available if configured:
-- `GET /auth/oauth/login`
-- `GET /auth/oauth/callback`
-
-### Built-in OIDC provider (authorization server)
-This backend also exposes OAuth 2.0 + OpenID Connect endpoints where users authenticate using email/username + password.
-
-Minimum implemented flow: Authorization Code + PKCE.
-
-Provider endpoints:
 - `GET /.well-known/openid-configuration`
 - `GET /oauth/jwks`
-- `GET /oauth/login` (first-party sign-in UI)
-- `POST /oauth/login`
-- `GET /oauth/consent`
-- `POST /oauth/consent`
+- `GET /oauth/login` / `POST /oauth/login`
+- `GET /oauth/consent` / `POST /oauth/consent`
 - `POST /oauth/par`
 - `GET /oauth/authorize`
 - `POST /oauth/token`
@@ -45,62 +26,32 @@ Provider endpoints:
 - `POST /oauth/revoke`
 - `POST /oauth/introspect`
 - `GET /oauth/logout`
-- `POST /oauth/register` (admin only)
-- `GET /oauth/clients` (admin only)
-- `POST /oauth/clients/:clientId/rotate-secret` (admin only)
-- `POST /oauth/clients/:clientId/revoke` (admin only)
 
-Important validation enforced:
-- exact `redirect_uri` matching
-- required `state`
-- required PKCE (`S256`)
-- required `nonce` when `openid` scope is requested
-- `prompt` (`none/login/consent`) handling
-- `max_age` handling
-- short-lived one-time authorization codes
-- refresh token rotation with family reuse detection
-- `at_hash`, `auth_time`, `amr`, `acr` claims in ID token
-- login lockout protection (failed-attempt threshold)
+## Quick Start
 
-## Security baseline included
+### Install Anywhere In One Command
 
-- `httpOnly` signed session cookie
-- CSRF token checks for protected POST endpoints
-- Origin/referer validation for state-changing requests
-- Helmet + rate limiting + strict CORS allowlist
-- Pluggable DB state backend:
-  - `DB_MODE=file` (default, `server/data/app-db.json`)
-  - `DB_MODE=postgres` (via `DATABASE_URL`)
-- Structured security audit logs
-- Optional JWKS-based ID token validation for OAuth sessions
-- Encrypted + authenticated state tokens (`AES-256-GCM`)
-- OIDC dashboard flow uses PAR (`request_uri`) to avoid exposing full auth params in browser URL
-- `private_key_jwt` client authentication support for `/oauth/token`, `/oauth/par`, `/oauth/introspect`, `/oauth/revoke`
-- JARM response modes support: `query.jwt`, `form_post.jwt` (signed authorization response JWT)
-- DPoP-bound and mTLS-thumbprint-bound access token support (`cnf` binding)
-- `response_mode=form_post` support to reduce callback query leakage in browser history/logs
-- Strict mode support: mandatory DPoP (+ nonce), header-based mTLS disabled by default, confidential clients can be forced to `private_key_jwt` only
+```bash
+npx @cyrusdemon/doauth my-oauth --start
+```
 
-## API endpoints for dashboards
+This scaffolds the full project, runs guided setup, installs dependencies, starts backend + frontend on free ports, and opens Super Admin panel.
 
-- `POST /auth/admin/login`
-- `POST /auth/user/signup`
-- `POST /auth/aadhaar-otp/request`
-- `POST /auth/aadhaar-otp/verify`
-- `POST /auth/face/handoff/init`
-- `GET /auth/face/handoff/:sessionId/status`
-- `POST /auth/face/handoff/callback`
-- `POST /auth/face/handoff/:sessionId/complete`
-- `POST /auth/user/login`
-- `GET /auth/me`
-- `POST /auth/logout`
-- `GET /api/admin/dashboard` (admin only)
-- `GET /api/admin/users` (admin only)
-- `GET /api/user/dashboard` (user only)
+### One-command OAuth Setup (Recommended)
 
-## Run locally
+```bash
+npm run setup:oauth
+```
 
-### 1. Server
+What this wizard does:
+- checks required tools and asks `Y/N` before installing missing ones
+- auto-selects free ports for backend/client
+- accepts DB URL, Redis URL, and multiple OAuth redirect URLs
+- applies secure OAuth defaults and starts the stack
+- can auto-open Super Admin panel (`/admin-login`)
+
+### Server
+
 ```bash
 cd server
 cp .env.example .env
@@ -108,81 +59,22 @@ npm install
 npm run dev
 ```
 
-Optional Postgres mode:
-```bash
-cd server
-# set DB_MODE=postgres and DATABASE_URL in .env first
-npm run db:migrate
-# optional: import existing file DB data into postgres tables (one-time)
-npm run db:import-file
-# if re-importing, you can clear target tables first:
-# npm run db:import-file -- --truncate
-npm run dev
-```
+### Client
 
-### 2. Client
 ```bash
 cd client
 npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`.
+Backend runs at `http://localhost:4000` and frontend at `http://localhost:5173`.
 
-## One-command Cloudflare tunnel (Dashboard + Backend)
+## Notes
 
-Run from project root:
-
-```bash
-./scripts/start-cloudflare-stack.sh
-```
-
-This will:
-- start backend and client locally on dedicated ports,
-- create 2 free `trycloudflare.com` tunnels,
-- save generated public URLs in JSON:
-  - `.runtime/cloudflare-urls.json`
-
-Stop all related processes:
-
-```bash
-./scripts/stop-cloudflare-stack.sh
-```
-
-## One-command local OAuth stack
-
-Run from project root:
-
-```bash
-./start
-# or
-./scripts/start-local-oauth-stack.sh
-```
-
-What this command does automatically:
-- if `server/.env` is missing, generates secure defaults (cookie secret, face callback secret, admin password)
-- installs server and client dependencies
-- ensures PostgreSQL 16 is available/running (Homebrew path)
-- creates DB `doctorsapp_oauth` if missing
-- runs DB migrations
-- imports `data/app-db.json` (if present)
-- starts backend and client on localhost
-- opens browser automatically to OAuth login/authorize screen
-
-## Package-style installer (npm-like)
-
-You can scaffold this OAuth project into any folder with one command:
-
-```bash
-npm install -g .
-create-doctorsapp-oauth ./my-oauth-app --start
-```
-
-What this command does:
-- copies project starter files into target folder
-- auto-generates `server/.env` with strong secrets and random admin password
-- installs dependencies for `server` and `client`
-- optionally starts stack (`--start`) and opens login flow
+- OAuth UI templates are currently defined in:
+  - `server/src/index.js` (`/oauth/login` route HTML)
+  - `server/src/index.js` (`renderConsentPage` function)
+- Encryption key material is stored in `.runtime/app-encryption.keys` via `APP_ENCRYPTION_KEYS_FILE`
 
 Full clean recreate:
 
@@ -203,7 +95,10 @@ Stop local stack:
 - Change default seeded admin credentials immediately.
 - Keep `ALLOW_DEMO_LOGIN=false` in production.
 - Keep `STRICT_SESSION_BINDING=true`.
+- Keep `REQUIRE_ADMIN_MFA=true`.
 - Set `OIDC_ISSUER` to your public HTTPS backend URL.
+- In production, keep `OIDC_DYNAMIC_CLIENT_REGISTRATION_ENABLED=false` unless explicitly required.
+- For HSM/KMS signing integration, switch to `OIDC_SIGNER_MODE=remote` and wire signer/JWKS envs.
 - For PostgreSQL mode, run `npm run db:migrate` during deployment and before app startup.
 - If migrating from file DB, run `npm run db:import-file` once after migrations (`DB_IMPORT_SOURCE` can override source path).
 - Keep `AADHAAR_OTP_PROVIDER=abdm` in production and disable mock OTP response.

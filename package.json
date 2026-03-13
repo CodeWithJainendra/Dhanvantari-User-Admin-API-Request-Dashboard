@@ -1,9 +1,46 @@
 {
-  "name": "create-doctorsapp-oauth",
-  "version": "1.0.0",
-  "private": true,
+  "name": "@cyrusdemon/doauth",
+  "version": "1.0.1",
+  "description": "Create and run a self-hostable OAuth/OIDC stack with admin dashboard in one command.",
+  "private": false,
+  "license": "MIT",
+  "keywords": [
+    "oauth",
+    "oidc",
+    "create",
+    "scaffold",
+    "auth",
+    "doctorsapp"
+  ],
+  "files": [
+    "README.md",
+    ".gitignore",
+    "start",
+    "stop",
+    "scripts",
+    "client/index.html",
+    "client/package.json",
+    "client/package-lock.json",
+    "client/src",
+    "client/vite.config.js",
+    "server/.env.example",
+    "server/package.json",
+    "server/package-lock.json",
+    "server/playwright.config.mjs",
+    "server/src",
+    "server/tests",
+    "server/data/app-db.json"
+  ],
   "type": "module",
+  "scripts": {
+    "setup:oauth": "node scripts/setup-oauth-wizard.mjs",
+    "setup:oauth:start": "bash ./scripts/start-local-oauth-stack.sh",
+    "pack:check": "npm pack --dry-run"
+  },
   "bin": {
-    "create-doctorsapp-oauth": "scripts/create-oauth-app.mjs"
+    "doauth": "scripts/create-oauth-app.mjs"
+  },
+  "engines": {
+    "node": ">=18.18.0"
   }
 }

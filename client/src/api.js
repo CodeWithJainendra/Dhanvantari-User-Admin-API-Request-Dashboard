@@ -1,4 +1,28 @@
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000';
+const API_BASE_CANDIDATES = (() => {
+  const fromEnv = import.meta.env.VITE_API_BASE_URL;
+  if (fromEnv) {
+    const primary = String(fromEnv);
+    const candidates = [primary];
+    try {
+      const url = new URL(primary);
+      if (url.hostname === 'localhost') {
+        url.hostname = '127.0.0.1';
+        candidates.push(url.toString().replace(/\/$/, ''));
+      } else if (url.hostname === '127.0.0.1') {
+        url.hostname = 'localhost';
+        candidates.push(url.toString().replace(/\/$/, ''));
+      }
+    } catch {
+      // keep env base only
+    }
+    return [...new Set(candidates)];
+  }
+
+  const candidates = ['http://localhost:4000', 'http://127.0.0.1:4000'];
+  return [...new Set(candidates)];
+})();
+let activeApiBaseUrl = API_BASE_CANDIDATES[0] || API_BASE_URL;
 const dpopRuntime = {
   keyPairPromise: null,
   publicJwk: null,
@@ -107,8 +131,8 @@ function shouldAttachDpop(path) {
   return String(path || '').startsWith('/api/');
 }
 
-function buildHtu(path) {
-  const absolute = new URL(`${API_BASE_URL}${path}`);
+function buildHtu(baseUrl, path) {
+  const absolute = new URL(`${baseUrl}${path}`);
   return `${absolute.origin}${absolute.pathname}`;
 }
 
@@ -151,7 +175,7 @@ export async function apiFetch(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const attachDpop = shouldAttachDpop(path);
 
-  const buildHeaders = async (nonce) => {
+  const buildHeaders = async (nonce, baseUrl) => {
     const headers = new Headers(options.headers || {});
 
     if (method !== 'GET' && method !== 'HEAD') {
@@ -162,7 +186,7 @@ export async function apiFetch(path, options = {}) {
     }
 
     if (attachDpop) {
-      const htu = buildHtu(path);
+      const htu = buildHtu(baseUrl, path);
       const dpopProof = await createDpopProof({ method, htu, nonce });
       headers.set('DPoP', dpopProof);
     }
@@ -171,45 +195,74 @@ export async function apiFetch(path, options = {}) {
   };
 
   let response;
+  let lastNetworkError = null;
   try {
-    const initialHeaders = await buildHeaders(dpopRuntime.nonce);
-    response = await fetch(`${API_BASE_URL}${path}`, {
-      ...options,
-      headers: initialHeaders,
-      credentials: 'include'
-    });
+    for (const baseUrl of API_BASE_CANDIDATES) {
+      try {
+        let nonceForAttempt = dpopRuntime.nonce;
+        let dpopRetryCount = 0;
+        while (true) {
+          const requestHeaders = await buildHeaders(nonceForAttempt, baseUrl);
+          response = await fetch(`${baseUrl}${path}`, {
+            ...options,
+            headers: requestHeaders,
+            credentials: 'include'
+          });
 
-    const challengeNonce = extractDpopNonce(response);
-    if (challengeNonce) {
-      dpopRuntime.nonce = challengeNonce;
+          activeApiBaseUrl = baseUrl;
+
+          const challengeNonce = extractDpopNonce(response);
+          if (challengeNonce) {
+            dpopRuntime.nonce = challengeNonce;
+          }
+
+          if (
+            attachDpop &&
+            response.status === 401 &&
+            challengeNonce &&
+            dpopRetryCount < 2
+          ) {
+            nonceForAttempt = challengeNonce;
+            dpopRetryCount += 1;
+            continue;
+          }
+          break;
+        }
+        break;
+      } catch (err) {
+        if (err instanceof TypeError) {
+          lastNetworkError = err;
+          continue;
+        }
+        throw err;
+      }
     }
 
-    if (
-      attachDpop &&
-      response.status === 401 &&
-      challengeNonce
-    ) {
-      const retryHeaders = await buildHeaders(challengeNonce);
-      response = await fetch(`${API_BASE_URL}${path}`, {
-        ...options,
-        headers: retryHeaders,
-        credentials: 'include'
-      });
-      const retryNonce = extractDpopNonce(response);
-      if (retryNonce) {
-        dpopRuntime.nonce = retryNonce;
-      }
+    if (!response && lastNetworkError) {
+      throw lastNetworkError;
     }
   } catch (err) {
     const isNetworkError = err instanceof TypeError;
     if (isNetworkError) {
-      throw new Error(`Backend unreachable at ${API_BASE_URL}. Start server and retry.`);
+      throw new Error(`Backend unreachable at ${API_BASE_CANDIDATES.join(' or ')}. Start server and retry.`);
     }
     throw err;
   }
 
   if (!response.ok) {
-    const message = await response.text();
+    let message = '';
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      try {
+        const payload = await response.json();
+        message = payload?.error_description || payload?.error || JSON.stringify(payload);
+      } catch {
+        message = '';
+      }
+    }
+    if (!message) {
+      message = await response.text();
+    }
     throw new Error(message || `Request failed: ${response.status}`);
   }
 
@@ -217,5 +270,5 @@ export async function apiFetch(path, options = {}) {
 }
 
 export function getApiBaseUrl() {
-  return API_BASE_URL;
+  return activeApiBaseUrl;
 }

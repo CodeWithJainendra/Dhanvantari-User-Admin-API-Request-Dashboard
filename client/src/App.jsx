@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { apiFetch } from './api';
+import * as THREE from 'three';
+import { apiFetch, getApiBaseUrl } from './api';
 
 const signupDefaults = {
   name: '',
@@ -10,7 +11,6 @@ const signupDefaults = {
   password: '',
   aadhaar: ''
 };
-const userLoginDefaults = { email: '', password: '' };
 const adminLoginDefaults = { username: '', password: '' };
 
 const authPathToTab = {
@@ -33,6 +33,12 @@ const settingsDefaults = {
   dashboardDensity: 'comfortable'
 };
 
+const infraDefaults = {
+  databaseUrl: '',
+  redisUrl: '',
+  redirectUrisText: ''
+};
+
 function isAuthPath(pathname) {
   return Object.prototype.hasOwnProperty.call(authPathToTab, pathname);
 }
@@ -45,9 +51,12 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [oauthPopupBusy, setOauthPopupBusy] = useState(false);
+  const oauthPopupRef = useRef(null);
+  const oauthPopupLaunchLockRef = useRef(false);
+  const oauthHeroThreeRef = useRef(null);
 
   const [signupForm, setSignupForm] = useState(signupDefaults);
-  const [userForm, setUserForm] = useState(userLoginDefaults);
   const [adminForm, setAdminForm] = useState(adminLoginDefaults);
   const [aadhaarChallengeId, setAadhaarChallengeId] = useState('');
   const [aadhaarVerificationToken, setAadhaarVerificationToken] = useState('');
@@ -76,10 +85,20 @@ function App() {
 
   const [settingsForm, setSettingsForm] = useState(settingsDefaults);
   const [settingsLoading, setSettingsLoading] = useState(false);
+  const [infraForm, setInfraForm] = useState(infraDefaults);
+  const [infraBusy, setInfraBusy] = useState(false);
+  const [infraTesting, setInfraTesting] = useState(false);
+  const [infraTestResult, setInfraTestResult] = useState(null);
 
   const [apiCatalog, setApiCatalog] = useState([]);
   const [apiDocsLoading, setApiDocsLoading] = useState(false);
   const [selectedApiKeys, setSelectedApiKeys] = useState([]);
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogSortBy, setCatalogSortBy] = useState('relevance');
+  const [catalogViewMode, setCatalogViewMode] = useState('grid');
+  const [catalogMethodFilter, setCatalogMethodFilter] = useState([]);
+  const [catalogAuthFilter, setCatalogAuthFilter] = useState(['public', 'bearer']);
+  const [catalogSectionFilter, setCatalogSectionFilter] = useState([]);
   const [requestNote, setRequestNote] = useState('');
   const [myRequests, setMyRequests] = useState([]);
   const [adminRequests, setAdminRequests] = useState([]);
@@ -101,6 +120,148 @@ function App() {
         : { ...prev, preferredTheme: theme }
     ));
   }, [theme]);
+
+  useEffect(() => {
+    if (tab !== 'user-login') return undefined;
+    const mountEl = oauthHeroThreeRef.current;
+    if (!mountEl) return undefined;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(52, 1, 0.1, 60);
+    camera.position.set(0, 0, 7.2);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setClearColor(0x000000, 0);
+    mountEl.innerHTML = '';
+    mountEl.appendChild(renderer.domElement);
+
+    const root = new THREE.Group();
+    scene.add(root);
+
+    const swarms = [];
+    const makeSwarm = ({ count, radius, depth, size, color, opacity, drift, speed }) => {
+      const geometry = new THREE.BufferGeometry();
+      const positions = new Float32Array(count * 3);
+      const seed = new Float32Array(count * 4);
+      for (let i = 0; i < count; i += 1) {
+        const theta = Math.random() * Math.PI * 2;
+        const ringBias = (Math.random() - 0.5) * 0.38;
+        const radial = radius + ringBias;
+        const x = Math.cos(theta) * radial;
+        const y = Math.sin(theta) * radial * 0.58;
+        const z = (Math.random() - 0.5) * depth;
+        positions[i * 3] = x;
+        positions[i * 3 + 1] = y;
+        positions[i * 3 + 2] = z;
+        seed[i * 4] = x;
+        seed[i * 4 + 1] = y;
+        seed[i * 4 + 2] = z;
+        seed[i * 4 + 3] = Math.random() * Math.PI * 2;
+      }
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const material = new THREE.PointsMaterial({
+        size,
+        color,
+        transparent: true,
+        opacity,
+        sizeAttenuation: false,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const cloud = new THREE.Points(geometry, material);
+      root.add(cloud);
+      swarms.push({ cloud, geometry, material, positions, seed, drift, speed });
+    };
+
+    makeSwarm({
+      count: 360,
+      radius: 2.2,
+      depth: 3.4,
+      size: 2.2,
+      color: 0x7ec8ff,
+      opacity: 0.92,
+      drift: 0.13,
+      speed: 0.72
+    });
+    makeSwarm({
+      count: 240,
+      radius: 1.52,
+      depth: 2.7,
+      size: 2.9,
+      color: 0x19d0b4,
+      opacity: 0.84,
+      drift: 0.17,
+      speed: 1.04
+    });
+    makeSwarm({
+      count: 120,
+      radius: 0.85,
+      depth: 1.8,
+      size: 3.6,
+      color: 0xffffff,
+      opacity: 0.74,
+      drift: 0.1,
+      speed: 1.3
+    });
+
+    const resize = () => {
+      const width = mountEl.clientWidth || 640;
+      const height = mountEl.clientHeight || 240;
+      renderer.setSize(width, height, false);
+      camera.aspect = width / Math.max(1, height);
+      camera.updateProjectionMatrix();
+    };
+    resize();
+
+    const observer = new ResizeObserver(resize);
+    observer.observe(mountEl);
+
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let frameId = 0;
+    const clock = new THREE.Clock();
+    const animate = () => {
+      if (!reduceMotion) {
+        const t = clock.getElapsedTime();
+        root.rotation.y = t * 0.09;
+        root.rotation.x = Math.sin(t * 0.4) * 0.12;
+
+        for (const swarm of swarms) {
+          const attr = swarm.geometry.getAttribute('position');
+          const arr = attr.array;
+          const seed = swarm.seed;
+          for (let i = 0; i < arr.length; i += 3) {
+            const p = i / 3;
+            const sx = seed[p * 4];
+            const sy = seed[p * 4 + 1];
+            const sz = seed[p * 4 + 2];
+            const phase = seed[p * 4 + 3];
+            const wave = t * swarm.speed + phase;
+            arr[i] = sx + Math.sin(wave * 1.2 + sy * 0.7) * swarm.drift;
+            arr[i + 1] = sy + Math.cos(wave * 1.5 + sx * 0.6) * swarm.drift * 0.76;
+            arr[i + 2] = sz + Math.sin(wave + sz * 0.8) * swarm.drift * 0.9;
+          }
+          attr.needsUpdate = true;
+          swarm.cloud.rotation.z += 0.0015 * swarm.speed;
+          swarm.cloud.rotation.x += 0.0006 * swarm.speed;
+        }
+      }
+      renderer.render(scene, camera);
+      frameId = window.requestAnimationFrame(animate);
+    };
+    animate();
+
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      observer.disconnect();
+      for (const swarm of swarms) {
+        swarm.geometry.dispose();
+        swarm.material.dispose();
+      }
+      renderer.dispose();
+      mountEl.innerHTML = '';
+    };
+  }, [tab]);
 
   async function persistThemePreference(nextTheme) {
     if (!me) return;
@@ -208,6 +369,13 @@ function App() {
 
   useEffect(() => {
     if (!me) return;
+    if (isAuthPath(appPath) || appPath === '/') return;
+    // Avoid showing stale popup/login errors on dashboard after a successful sign-in.
+    setError('');
+  }, [me?.sub, appPath]);
+
+  useEffect(() => {
+    if (!me) return;
     syncThemeFromServer();
   }, [me?.sub]);
 
@@ -222,7 +390,10 @@ function App() {
   useEffect(() => {
     if (!me || appPath !== '/settings') return;
     loadSettings();
-  }, [me?.sub, appPath]);
+    if (isAdmin) {
+      loadInfrastructureConfig();
+    }
+  }, [me?.sub, appPath, isAdmin]);
 
   useEffect(() => {
     if (!me) return;
@@ -323,22 +494,162 @@ function App() {
   async function onUserLogin(event) {
     event.preventDefault();
     clearAlerts();
+    if (oauthPopupLaunchLockRef.current) {
+      return;
+    }
+    oauthPopupLaunchLockRef.current = true;
     try {
-      const response = await apiFetch('/auth/oidc/login/password', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          login: String(userForm.email || '').trim(),
-          password: String(userForm.password || '')
-        })
-      });
-      const data = await response.json();
-      if (!data?.authorizeUrl) {
-        throw new Error('OIDC authorize URL missing');
+      if (oauthPopupRef.current && !oauthPopupRef.current.closed) {
+        oauthPopupRef.current.focus();
+        setMessage('Login popup is already open.');
+        return;
       }
-      window.location.assign(data.authorizeUrl);
+      const configuredApiBase = new URL(getApiBaseUrl());
+      const popupUrl = new URL('/auth/oidc/login', configuredApiBase.origin);
+      popupUrl.searchParams.set('mode', 'popup');
+
+      const width = Math.min(560, Math.max(360, Math.round(window.screen.availWidth * 0.42)));
+      const height = Math.min(860, Math.max(620, Math.round(window.screen.availHeight * 0.9)));
+      const left = Math.max(0, Math.round((window.screen.availWidth - width) / 2));
+      const top = Math.max(0, Math.round((window.screen.availHeight - height) / 2));
+
+      const popup = window.open(
+        popupUrl.toString(),
+        'cdis_oidc_popup',
+        `popup=yes,toolbar=no,location=yes,status=no,menubar=no,scrollbars=yes,resizable=yes,width=${width},height=${height},left=${left},top=${top}`
+      );
+
+      if (!popup) {
+        window.location.assign(popupUrl.toString());
+        return;
+      }
+
+      oauthPopupRef.current = popup;
+      setOauthPopupBusy(true);
+      popup.focus();
+
+      const buildLoopbackPeerOrigin = (origin) => {
+        try {
+          const url = new URL(origin);
+          if (url.hostname === 'localhost') {
+            url.hostname = '127.0.0.1';
+            return url.origin;
+          }
+          if (url.hostname === '127.0.0.1') {
+            url.hostname = 'localhost';
+            return url.origin;
+          }
+        } catch {
+          return null;
+        }
+        return null;
+      };
+
+      const allowedPopupOrigins = new Set([configuredApiBase.origin]);
+      const loopbackPeerOrigin = buildLoopbackPeerOrigin(configuredApiBase.origin);
+      if (loopbackPeerOrigin) {
+        allowedPopupOrigins.add(loopbackPeerOrigin);
+      }
+
+      const waitForAuthenticatedSession = async (attempts = 28, delayMs = 250) => {
+        for (let i = 0; i < attempts; i += 1) {
+          try {
+            const meResponse = await apiFetch('/auth/me');
+            const meData = await meResponse.json();
+            if (meData?.authenticated && meData?.user) {
+              return meData.user;
+            }
+          } catch {
+            // Retry shortly; callback/session write can be slightly delayed.
+          }
+          if (i < attempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+        }
+        return null;
+      };
+
+      const popupResultMessage = await new Promise((resolve, reject) => {
+        let settled = false;
+        let closeTimer = null;
+        let inspectTimer = null;
+        let timeoutTimer = null;
+
+        function cleanup() {
+          window.removeEventListener('message', onMessage);
+          if (closeTimer) clearInterval(closeTimer);
+          if (inspectTimer) clearInterval(inspectTimer);
+          if (timeoutTimer) clearTimeout(timeoutTimer);
+        }
+
+        function done(handler) {
+          if (settled) return;
+          settled = true;
+          oauthPopupRef.current = null;
+          cleanup();
+          handler();
+        }
+
+        function onMessage(event) {
+          if (!allowedPopupOrigins.has(event.origin)) return;
+          const payload = event.data || {};
+          if (payload.source !== 'doctorsapp-oidc-popup') return;
+
+          if (payload.ok) {
+            done(() => resolve(String(payload.message || 'Signed in successfully.')));
+            return;
+          }
+          done(() => reject(new Error(payload.message || 'OIDC popup login failed')));
+        }
+
+        window.addEventListener('message', onMessage);
+        inspectTimer = setInterval(() => {
+          if (popup.closed) return;
+          try {
+            const href = popup.location?.href;
+            if (!href) return;
+            const url = new URL(href);
+            if (!allowedPopupOrigins.has(url.origin)) return;
+            const oauthError = url.searchParams.get('error');
+            if (!oauthError) return;
+            const oauthDescription = url.searchParams.get('error_description');
+            const details = oauthDescription
+              ? `${oauthError}: ${oauthDescription}`
+              : oauthError;
+            done(() => reject(new Error(`OIDC login failed (${details})`)));
+          } catch {
+            // Popup might be cross-origin while in transit; ignore and continue polling.
+          }
+        }, 220);
+        closeTimer = setInterval(() => {
+          if (popup.closed) {
+            done(async () => {
+              const user = await waitForAuthenticatedSession(40, 250);
+              if (user) {
+                resolve('Signed in successfully.');
+                return;
+              }
+              reject(new Error('Login was not completed.'));
+            });
+          }
+        }, 250);
+        timeoutTimer = setTimeout(() => {
+          done(() => reject(new Error('Login popup timed out. Please try again.')));
+        }, 2 * 60 * 1000);
+      });
+
+      const finalUser = await waitForAuthenticatedSession(44, 220);
+      if (!finalUser) {
+        throw new Error('Session not found after popup login');
+      }
+      setMe(finalUser);
+      navigate('/dashboard');
+      setMessage(popupResultMessage || 'Signed in successfully.');
     } catch (err) {
       setError(err.message);
+    } finally {
+      setOauthPopupBusy(false);
+      oauthPopupLaunchLockRef.current = false;
     }
   }
 
@@ -734,6 +1045,79 @@ function App() {
     }
   }
 
+  function infraFormToPayload(current) {
+    return {
+      databaseUrl: String(current.databaseUrl || '').trim(),
+      redisUrl: String(current.redisUrl || '').trim(),
+      redirectUris: String(current.redirectUrisText || '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+    };
+  }
+
+  async function loadInfrastructureConfig() {
+    try {
+      const response = await apiFetch('/api/admin/infrastructure');
+      const data = await response.json();
+      const config = data?.config || {};
+      setInfraForm({
+        databaseUrl: config.databaseUrl || '',
+        redisUrl: config.redisUrl || '',
+        redirectUrisText: Array.isArray(config.redirectUris) ? config.redirectUris.join(', ') : ''
+      });
+      setInfraTestResult(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function testInfrastructureConfig() {
+    clearAlerts();
+    setInfraTesting(true);
+    setInfraTestResult(null);
+    try {
+      const payload = infraFormToPayload(infraForm);
+      const response = await apiFetch('/api/admin/infrastructure/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      setInfraTestResult(data?.tests || null);
+      setMessage('Infrastructure connectivity test completed.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setInfraTesting(false);
+    }
+  }
+
+  async function saveInfrastructureConfig() {
+    clearAlerts();
+    setInfraBusy(true);
+    try {
+      const payload = infraFormToPayload(infraForm);
+      const response = await apiFetch('/api/admin/infrastructure', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      const config = data?.config || {};
+      setInfraForm({
+        databaseUrl: config.databaseUrl || '',
+        redisUrl: config.redisUrl || '',
+        redirectUrisText: Array.isArray(config.redirectUris) ? config.redirectUris.join(', ') : ''
+      });
+      setMessage(data?.message || 'Infrastructure configuration saved.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setInfraBusy(false);
+    }
+  }
+
   async function syncThemeFromServer() {
     try {
       const response = await apiFetch('/api/user/settings');
@@ -852,6 +1236,14 @@ function App() {
     ));
   }
 
+  function toggleFilterValue(setter, value) {
+    setter((prev) => (
+      prev.includes(value)
+        ? prev.filter((item) => item !== value)
+        : [...prev, value]
+    ));
+  }
+
   async function onSubmitAccessRequest(event) {
     event.preventDefault();
     clearAlerts();
@@ -877,7 +1269,22 @@ function App() {
     setRequestActionId(requestId);
 
     try {
-      await apiFetch(`/api/admin/docs/requests/${requestId}/${action}`, { method: 'POST' });
+      const actionLabel = action === 'approve' ? 'approval' : 'rejection';
+      const noteInput = window.prompt(`Enter ${actionLabel} note (minimum 8 characters):`, '');
+      if (noteInput === null) {
+        setRequestActionId('');
+        return;
+      }
+      const note = String(noteInput || '').trim();
+      if (note.length < 8) {
+        throw new Error('Note must be at least 8 characters.');
+      }
+
+      await apiFetch(`/api/admin/docs/requests/${requestId}/${action}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ note })
+      });
       setMessage(action === 'approve' ? 'Request approved.' : 'Request rejected.');
       await Promise.all([loadAdminRequests(), loadAdminAccessProfiles(), loadApiCatalog()]);
     } catch (err) {
@@ -892,7 +1299,7 @@ function App() {
       { id: 'overview', label: 'Overview', icon: 'OV', path: '/dashboard' },
       { id: 'settings', label: 'Settings', icon: 'ST', path: '/settings' },
       isAdmin
-        ? { id: 'functionality', label: 'Add Functionality', icon: 'NF', path: '/admin/functionality' }
+        ? { id: 'functionality', label: 'API Directory', icon: 'NF', path: '/admin/functionality' }
         : { id: 'requests', label: 'Request Access', icon: 'RQ', path: '/request-access' }
     ];
 
@@ -902,8 +1309,8 @@ function App() {
           <div className="sidebar-logo">
             <div className="sidebar-logo-mark">C</div>
             <div className="sidebar-logo-copy">
-              <h1>CDIS Suite</h1>
-              <p>Classic Console</p>
+              <h1>Dhanvantari Console</h1>
+              <p>User Admin Dashboard</p>
             </div>
             <button
               className="sidebar-toggle"
@@ -942,9 +1349,9 @@ function App() {
         <div className="main-wrapper">
           <header className="topbar">
             <button className="btn" onClick={toggleTheme}>
-              {theme === 'light' ? '🌙' : '☀️'}
+              {theme === 'light' ? 'Dark Mode' : 'Light Mode'}
             </button>
-            <button className="btn danger" onClick={onLogout}>Sign Out</button>
+            <button className="btn danger" onClick={onLogout}>Logout</button>
           </header>
           <main className="content-area">{children}</main>
         </div>
@@ -1284,8 +1691,8 @@ function App() {
             <div className="action-grid-pro">
               <button className="action-card-pro" onClick={() => navigate('/settings')}>
                 <span className="icon">⚙️</span>
-                <strong>Manage Theme</strong>
-                <p>Customize your dark/light workspace.</p>
+                <strong>Manage Settings</strong>
+                <p>Update profile, theme, and workspace preferences.</p>
               </button>
               <button className="action-card-pro" onClick={() => navigate('/request-access')}>
                 <span className="icon">🔑</span>
@@ -1427,6 +1834,88 @@ function App() {
                 </div>
               </div>
 
+              {isAdmin && (
+                <>
+                  <div className="settings-separator"></div>
+                  <div className="settings-section">
+                    <div className="section-info">
+                      <h4>Infrastructure Config</h4>
+                      <p>Connect Database, Redis, and OAuth redirect URLs for self-hosted deployments.</p>
+                    </div>
+                    <div className="section-content">
+                      <div className="form-group">
+                        <label>Database URL</label>
+                        <input
+                          className="input-pro"
+                          type="text"
+                          placeholder="postgres://user:pass@host:5432/dbname"
+                          value={infraForm.databaseUrl}
+                          onChange={(e) => setInfraForm((prev) => ({ ...prev, databaseUrl: e.target.value }))}
+                        />
+                      </div>
+
+                      <div className="form-group">
+                        <label>Redis URL</label>
+                        <input
+                          className="input-pro"
+                          type="text"
+                          placeholder="redis://host:6379"
+                          value={infraForm.redisUrl}
+                          onChange={(e) => setInfraForm((prev) => ({ ...prev, redisUrl: e.target.value }))}
+                        />
+                      </div>
+
+                      <div className="form-group">
+                        <label>OAuth Redirect URLs (comma separated)</label>
+                        <textarea
+                          className="input-pro"
+                          rows={4}
+                          placeholder="https://app.example.com/callback, http://127.0.0.1:5173/callback"
+                          value={infraForm.redirectUrisText}
+                          onChange={(e) => setInfraForm((prev) => ({ ...prev, redirectUrisText: e.target.value }))}
+                        />
+                        <span className="input-hint">These URLs are validated and synced with default OAuth client.</span>
+                      </div>
+
+                      <div className="settings-actions">
+                        <button
+                          className="btn"
+                          type="button"
+                          onClick={testInfrastructureConfig}
+                          disabled={infraTesting || infraBusy}
+                        >
+                          {infraTesting ? 'Testing...' : 'Test Connections'}
+                        </button>
+                        <button
+                          className="btn admin-btn"
+                          type="button"
+                          onClick={saveInfrastructureConfig}
+                          disabled={infraBusy || infraTesting}
+                        >
+                          {infraBusy ? 'Saving...' : 'Save Infrastructure'}
+                        </button>
+                      </div>
+
+                      {infraTestResult && (
+                        <div className="infra-results">
+                          <div className={`infra-result ${infraTestResult.database?.ok ? 'ok' : 'bad'}`}>
+                            <strong>Database:</strong> {infraTestResult.database?.message || 'Not tested'}
+                          </div>
+                          <div className={`infra-result ${infraTestResult.redis?.ok ? 'ok' : 'bad'}`}>
+                            <strong>Redis:</strong> {infraTestResult.redis?.message || 'Not tested'}
+                          </div>
+                          <div className={`infra-result ${infraTestResult.redirects?.ok ? 'ok' : 'bad'}`}>
+                            <strong>Redirects:</strong> {infraTestResult.redirects?.ok
+                              ? 'Redirect URI validation passed.'
+                              : 'Redirect URI validation failed. Check scheme/domain and try again.'}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+
               <div className="settings-footer">
                 <button className="btn admin-btn save-btn" type="submit">Commit Preferences</button>
               </div>
@@ -1438,178 +1927,236 @@ function App() {
   }
 
   function adminFunctionalityView() {
-    const allEndpoints = apiCatalog.flatMap((section) => section.endpoints || []);
-    const publicCount = allEndpoints.filter((item) => item.authType === 'public').length;
-    const bearerCount = allEndpoints.filter((item) => item.authType === 'bearer').length;
+    const allEndpoints = apiCatalog.flatMap((section) => (
+      (section.endpoints || []).map((endpoint) => ({
+        ...endpoint,
+        sectionKey: section.sectionKey,
+        sectionTitle: section.title
+      }))
+    ));
 
-    function selectedUserProfile() {
-      if (!selectedAccessUser) return null;
+    const uniqueMethods = Array.from(
+      new Set(allEndpoints.map((item) => String(item.method || 'GET').toUpperCase()))
+    ).sort();
 
-      const user = selectedAccessUser.user || {};
-      const name = selectedAccessUser.userName || user.name || 'Unknown User';
-      const email = selectedAccessUser.userEmail || user.email || selectedAccessUser.userSub;
-      const createdAt = user.createdAt ? new Date(user.createdAt).toLocaleString() : '-';
-      const approvedAt = user.approvedAt ? new Date(user.approvedAt).toLocaleString() : '-';
-      const aadhaarMasked = user.aadhaar?.masked || (user.aadhaar?.last4 ? `XXXXXXXX${user.aadhaar.last4}` : '-');
-      const aadhaarVerifiedAt = user.aadhaar?.verifiedAt ? new Date(user.aadhaar.verifiedAt).toLocaleString() : '-';
-      const aadhaarProvider = user.aadhaar?.provider || '-';
-      const aadhaarVerified = Boolean(user.aadhaar?.verifiedAt);
+    const uniqueSections = apiCatalog.map((section) => ({
+      sectionKey: section.sectionKey,
+      title: section.title,
+      count: (section.endpoints || []).length
+    }));
 
-      return (
-        <div className="user-meta-grid">
-          <div><span>Name</span><strong>{name}</strong></div>
-          <div><span>Email</span><strong>{email}</strong></div>
-          <div><span>User ID</span><strong>{selectedAccessUser.userSub}</strong></div>
-          <div><span>Role</span><strong>{user.role || '-'}</strong></div>
-          <div><span>Status</span><strong>{user.status || '-'}</strong></div>
-          <div><span>Phone</span><strong>{user.phone || '-'}</strong></div>
-          <div><span>City</span><strong>{user.city || '-'}</strong></div>
-          <div><span>Created</span><strong>{createdAt}</strong></div>
-          <div><span>Approved At</span><strong>{approvedAt}</strong></div>
-          <div><span>Aadhaar</span><strong>{aadhaarMasked}</strong></div>
-          <div><span>Aadhaar Provider</span><strong>{aadhaarProvider}</strong></div>
-          <div><span>Aadhaar Verified</span><strong>{aadhaarVerified ? 'Yes' : 'No'}</strong></div>
-          <div><span>Aadhaar Verified At</span><strong>{aadhaarVerifiedAt}</strong></div>
-          <div><span>Total Requests</span><strong>{selectedAccessUser.totalRequests ?? 0}</strong></div>
-        </div>
-      );
-    }
+    const normalizedQuery = catalogSearch.trim().toLowerCase();
 
-    function expandedUserDetailsModal() {
-      if (!expandUserDetails || !selectedAccessUser) return null;
+    const filteredEndpoints = allEndpoints
+      .filter((endpoint) => {
+        const method = String(endpoint.method || 'GET').toUpperCase();
+        const authType = endpoint.authType === 'public' ? 'public' : 'bearer';
+        const sectionKey = endpoint.sectionKey;
+        const haystack = [
+          endpoint.title,
+          endpoint.description,
+          endpoint.path,
+          endpoint.sectionTitle,
+          endpoint.method,
+          endpoint.auth
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
 
-      return (
-        <div className="modal-overlay" onClick={() => setExpandUserDetails(false)}>
-          <div className="modal-card" onClick={(event) => event.stopPropagation()}>
-            <div className="modal-head">
-              <h4>Expanded User Details</h4>
-              <button className="btn" onClick={() => setExpandUserDetails(false)}>Close</button>
-            </div>
+        if (normalizedQuery && !haystack.includes(normalizedQuery)) return false;
+        if (catalogMethodFilter.length && !catalogMethodFilter.includes(method)) return false;
+        if (catalogAuthFilter.length && !catalogAuthFilter.includes(authType)) return false;
+        if (catalogSectionFilter.length && !catalogSectionFilter.includes(sectionKey)) return false;
 
-            {selectedAccessUser.grantedApis?.length ? (
-              <div className="granted-chip-wrap">
-                {selectedAccessUser.grantedApis.map((api) => (
-                  <div key={api.key} className="granted-chip">
-                    <span>{api.method} {api.path}</span>
-                    <button
-                      className="btn danger"
-                      onClick={() => revokeApiAccess(selectedAccessUser.userSub, api.key)}
-                      disabled={revokeBusyKey === `${selectedAccessUser.userSub}:${api.key}`}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="empty-note">No granted APIs yet.</p>
-            )}
+        return true;
+      })
+      .sort((a, b) => {
+        if (catalogSortBy === 'name') {
+          return String(a.title || '').localeCompare(String(b.title || ''));
+        }
+        if (catalogSortBy === 'method') {
+          return String(a.method || '').localeCompare(String(b.method || ''));
+        }
+        if (catalogSortBy === 'path') {
+          return String(a.path || '').localeCompare(String(b.path || ''));
+        }
+        return 0;
+      });
 
-            <div style={{ marginTop: '14px' }}>
-              <strong style={{ fontSize: '0.82rem' }}>Request History</strong>
-              {selectedAccessUser.requests?.length ? (
-                <div className="request-list" style={{ marginTop: '8px' }}>
-                  {selectedAccessUser.requests.map((request) => (
-                    <div key={request.id} className="request-item">
-                      <div>
-                        <small>{new Date(request.createdAt).toLocaleString()}</small>
-                        <p>APIs: {request.apiKeys.join(', ')}</p>
-                      </div>
-                      <span className={`status-pill ${request.status === 'approved' ? 'approved' : request.status === 'pending' ? 'pending' : 'rejected'}`}>
-                        {request.status}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="empty-note">No request history.</p>
-              )}
-            </div>
-          </div>
-        </div>
-      );
-    }
+    const endpointsBySection = uniqueSections
+      .map((section) => ({
+        ...section,
+        endpoints: filteredEndpoints.filter((endpoint) => endpoint.sectionKey === section.sectionKey)
+      }))
+      .filter((section) => section.endpoints.length > 0);
+
+    const totalMatches = filteredEndpoints.length;
+
+    const clearDirectoryFilters = () => {
+      setCatalogSearch('');
+      setCatalogSortBy('relevance');
+      setCatalogViewMode('grid');
+      setCatalogMethodFilter([]);
+      setCatalogAuthFilter(['public', 'bearer']);
+      setCatalogSectionFilter([]);
+    };
 
     return (
       <DashboardLayout activeTab="functionality">
-        <div className="page-header">
-          <h2>Add New Functionality</h2>
-          <p className="page-subtext">Admin can review API access requests and control visibility in docs.</p>
-        </div>
-
-        <section className="admin-panel">
-          <h3>Security Matrix</h3>
-          <div className="request-item">
-            <div>
-              <strong>Public APIs: {publicCount}</strong>
-              <p>Read-only/discovery endpoints only.</p>
+        <section className="directory-shell">
+          <header className="directory-header">
+            <div className="directory-brand">
+              <h2>CDIS API Directory</h2>
+              <p>Explore, filter, and review published API endpoints across all sections.</p>
             </div>
-            <div>
-              <strong>Bearer Protected APIs: {bearerCount}</strong>
-              <p>Sensitive operations require JWT bearer token.</p>
+            <div className="directory-header-actions">
+              <button className="btn" type="button" onClick={() => navigate('/dashboard')}>Back</button>
+              <button className="btn" type="button" onClick={clearDirectoryFilters}>Reset Filters</button>
+            </div>
+          </header>
+
+          <div className="directory-toolbar">
+            <input
+              type="search"
+              className="directory-search"
+              placeholder="Search endpoint, path, method, section..."
+              value={catalogSearch}
+              onChange={(event) => setCatalogSearch(event.target.value)}
+            />
+            <div className="directory-toolbar-meta">
+              <span>{totalMatches} endpoints found</span>
+            </div>
+            <div className="directory-toolbar-controls">
+              <label>
+                View
+                <select value={catalogViewMode} onChange={(event) => setCatalogViewMode(event.target.value)}>
+                  <option value="grid">Grid</option>
+                  <option value="list">List</option>
+                </select>
+              </label>
+              <label>
+                Sort
+                <select value={catalogSortBy} onChange={(event) => setCatalogSortBy(event.target.value)}>
+                  <option value="relevance">Relevance</option>
+                  <option value="name">Name</option>
+                  <option value="method">Method</option>
+                  <option value="path">Path</option>
+                </select>
+              </label>
             </div>
           </div>
-        </section>
 
-        <section className="admin-panel">
-          <h3>User API Access Control</h3>
-          {adminAccessProfiles.length === 0 ? (
-            <p className="empty-note">No user access profiles available.</p>
-          ) : (
-            <div className="request-list">
-              {adminAccessProfiles.map((profile) => (
-                <div key={profile.userSub} className="request-item">
-                  <div>
-                    <strong>{profile.userName || profile.user?.name || 'Unknown User'}</strong>
-                    <p>{profile.userEmail || profile.user?.email || profile.userSub}</p>
-                    <small>Granted: {profile.totalGranted} APIs</small>
-                  </div>
-                  <div className="request-actions">
-                    <button className="btn" onClick={() => viewAccessUserDetails(profile.userSub)}>Details</button>
-                  </div>
+          <div className="directory-layout">
+            <aside className="directory-filters">
+              <div className="filter-block">
+                <h4>HTTP Method</h4>
+                <div className="filter-options">
+                  {uniqueMethods.map((method) => (
+                    <label key={method} className="filter-option">
+                      <input
+                        type="checkbox"
+                        checked={catalogMethodFilter.length === 0 || catalogMethodFilter.includes(method)}
+                        onChange={() => {
+                          if (catalogMethodFilter.length === 0) {
+                            setCatalogMethodFilter(uniqueMethods.filter((item) => item !== method));
+                            return;
+                          }
+                          toggleFilterValue(setCatalogMethodFilter, method);
+                        }}
+                      />
+                      <span>{method}</span>
+                    </label>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section className="admin-panel">
-          <h3>Selected User Details</h3>
-          {selectedAccessUserLoading ? (
-            <p className="empty-note">Loading user details...</p>
-          ) : !selectedAccessUser ? (
-            <p className="empty-note">Select any user above to view details and remove APIs.</p>
-          ) : (
-            <div className="user-access-detail">
-              {selectedUserProfile()}
-              <div style={{ marginTop: '12px' }}>
-                <button className="btn" onClick={() => setExpandUserDetails((prev) => !prev)}>
-                  Expand Details
-                </button>
               </div>
-              {expandedUserDetailsModal()}
-            </div>
-          )}
-        </section>
 
-        <section className="admin-panel">
-          <h3>API Reference Documentation (Admin View)</h3>
-          {apiDocsLoading ? (
-            <p className="empty-note">Loading API docs...</p>
-          ) : (
-            <div className="api-section-list">
-              {apiCatalog.map((section) => (
-                <div key={section.sectionKey} className="api-section">
-                  <h4>{section.title}</h4>
-                  <div className="api-card-grid">
-                    {section.endpoints.map((endpoint) => (
-                      <EndpointCard key={endpoint.key} endpoint={endpoint} />
-                    ))}
-                  </div>
+              <div className="filter-block">
+                <h4>Auth Type</h4>
+                <div className="filter-options">
+                  {['public', 'bearer'].map((auth) => (
+                    <label key={auth} className="filter-option">
+                      <input
+                        type="checkbox"
+                        checked={catalogAuthFilter.includes(auth)}
+                        onChange={() => toggleFilterValue(setCatalogAuthFilter, auth)}
+                      />
+                      <span>{auth === 'public' ? 'Public' : 'Bearer'}</span>
+                    </label>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
+              </div>
+
+              <div className="filter-block">
+                <h4>Sections</h4>
+                <div className="filter-options">
+                  {uniqueSections.map((section) => (
+                    <label key={section.sectionKey} className="filter-option">
+                      <input
+                        type="checkbox"
+                        checked={catalogSectionFilter.length === 0 || catalogSectionFilter.includes(section.sectionKey)}
+                        onChange={() => {
+                          if (catalogSectionFilter.length === 0) {
+                            setCatalogSectionFilter(uniqueSections
+                              .filter((item) => item.sectionKey !== section.sectionKey)
+                              .map((item) => item.sectionKey));
+                            return;
+                          }
+                          toggleFilterValue(setCatalogSectionFilter, section.sectionKey);
+                        }}
+                      />
+                      <span>{section.title}</span>
+                      <small>{section.count}</small>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </aside>
+
+            <section className="directory-results">
+              {apiDocsLoading ? (
+                <p className="empty-note">Loading API directory...</p>
+              ) : endpointsBySection.length === 0 ? (
+                <p className="empty-note">No endpoints match your filters.</p>
+              ) : (
+                <div className="directory-sections">
+                  {endpointsBySection.map((section) => (
+                    <div key={section.sectionKey} className="directory-section">
+                      <div className="directory-section-head">
+                        <h3>{section.title}</h3>
+                        <span>{section.endpoints.length} APIs</span>
+                      </div>
+                      <div className={`directory-card-grid ${catalogViewMode === 'list' ? 'list' : ''}`}>
+                        {section.endpoints.map((endpoint) => (
+                          <article key={endpoint.key} className="directory-card">
+                            <div className="directory-card-top">
+                              <span className={`http-badge method-${String(endpoint.method || 'get').toLowerCase()}`}>
+                                {String(endpoint.method || 'GET').toUpperCase()}
+                              </span>
+                              <span className={`auth-badge ${endpoint.authType === 'public' ? 'public' : 'bearer'}`}>
+                                {endpoint.authType === 'public' ? 'Public' : 'Bearer'}
+                              </span>
+                            </div>
+                            <h4>{endpoint.title}</h4>
+                            <p>{endpoint.description}</p>
+                            <code>{endpoint.path}</code>
+                            <div className="directory-card-foot">
+                              <span>{endpoint.sectionTitle}</span>
+                              {endpoint.granted ? (
+                                <span className="api-granted">Granted</span>
+                              ) : (
+                                <span className="status-pill pending">Not Granted</span>
+                              )}
+                            </div>
+                          </article>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
         </section>
       </DashboardLayout>
     );
@@ -1709,64 +2256,71 @@ function App() {
   }
 
   function authView() {
+    if (tab === 'user-login') {
+      return (
+        <main className="auth-wrap auth-wrap-oauth-only">
+          <form className="auth-form oauth-login-form oauth-single-form oauth-fullscreen-form" onSubmit={onUserLogin}>
+            <div className="oauth-launch-stage oauth-launch-stage-full">
+              <div className="oauth-dotfield" aria-hidden="true" />
+              <div ref={oauthHeroThreeRef} className="oauth-three-canvas" aria-hidden="true" />
+              <div className="oauth-launch-copy oauth-launch-copy-full">
+                <button className="primary oauth-cta oauth-stage-cta" type="submit" disabled={oauthPopupBusy}>
+                  {oauthPopupBusy ? 'Opening OAuth...' : 'Continue'}
+                </button>
+              </div>
+            </div>
+            {pendingSignup && (
+              <p className="text-warning" style={{ margin: '8px 0 0', fontSize: '0.8125rem' }}>
+                Pending approval: {pendingSignup.email}
+              </p>
+            )}
+          </form>
+        </main>
+      );
+    }
+
     return (
       <main className="auth-wrap">
-        <div className="auth-card-pro">
-          <div className="auth-theme-toggle">
-            <button className="btn" type="button" onClick={toggleTheme}>
-              {theme === 'light' ? '🌙' : '☀️'}
-            </button>
-          </div>
-          <header className="brand-auth">
-            <h1>CDIS Suite</h1>
-            <p>Secure Identity Access</p>
-          </header>
-
-          <section className="auth-main">
-            <header className="auth-card-header" style={{ marginBottom: '24px' }}>
-              <h2 style={{ fontSize: '1rem', fontWeight: '600', margin: '0' }}>
-                {tab === 'user-login' ? 'Sign in' : tab === 'signup' ? 'Create account' : 'Admin access'}
-              </h2>
+        <div className={`auth-card-pro ${tab === 'user-login' ? 'auth-card-oauth-only' : ''}`}>
+          {tab !== 'user-login' && (
+            <div className="auth-theme-toggle">
+              <button className="btn" type="button" onClick={toggleTheme}>
+                {theme === 'light' ? 'Dark' : 'Light'}
+              </button>
+            </div>
+          )}
+          {tab !== 'user-login' && (
+            <header className="brand-auth">
+              <h1>Dhanvantari Access Hub</h1>
+              <p>Secure sign in for the API request dashboard</p>
             </header>
+          )}
+
+          <section className={`auth-main ${tab === 'user-login' ? 'auth-main-immersive' : ''}`}>
+            {tab !== 'user-login' && (
+              <header className="auth-card-header">
+                <h2>
+                  {tab === 'signup' ? 'Create your account' : 'Administrator sign in'}
+                </h2>
+              </header>
+            )}
 
             {tab === 'user-login' && (
-              <form className="auth-form" onSubmit={onUserLogin}>
-                <label>Email address</label>
-                <input
-                  type="text"
-                  placeholder="name@company.com"
-                  required
-                  value={userForm.email}
-                  onChange={(e) => setUserForm((prev) => ({ ...prev, email: e.target.value }))}
-                />
-
-                <label>Password</label>
-                <input
-                  type="password"
-                  placeholder="••••••••"
-                  required
-                  value={userForm.password}
-                  onChange={(e) => setUserForm((prev) => ({ ...prev, password: e.target.value }))}
-                />
-
-                <button className="primary" type="submit">Continue</button>
-
+              <form className="auth-form oauth-login-form oauth-single-form" onSubmit={onUserLogin}>
+                <div className="oauth-launch-stage">
+                  <div ref={oauthHeroThreeRef} className="oauth-three-canvas" aria-hidden="true" />
+                  <div className="oauth-launch-copy">
+                    <button className="primary oauth-cta oauth-stage-cta" type="submit" disabled={oauthPopupBusy}>
+                      {oauthPopupBusy ? 'Opening OAuth...' : 'Continue'}
+                    </button>
+                  </div>
+                </div>
                 {pendingSignup && (
                   <p className="text-warning" style={{ margin: '8px 0 0', fontSize: '0.8125rem' }}>
                     Pending approval: {pendingSignup.email}
                   </p>
                 )}
 
-                <footer className="auth-footer" style={{ marginTop: '16px', fontSize: '0.8125rem', textAlign: 'center' }}>
-                  <span style={{ color: 'var(--text-muted)' }}>No account? </span>
-                  <button type="button" className="auth-link" onClick={() => setAuthTab('signup')}>
-                    Sign up
-                  </button>
-                  <span style={{ color: 'var(--text-muted)', margin: '0 8px' }}>•</span>
-                  <button type="button" className="auth-link" onClick={() => setAuthTab('admin-login')}>
-                    Admin
-                  </button>
-                </footer>
               </form>
             )}
 

@@ -1,216 +1,85 @@
-# Role-Based Dashboard App (React + Node)
+# Dhanvantari
 
-This project now supports two dashboards:
+Role-based admin and user dashboard for governing access to a healthcare platform's APIs, with a built-in OAuth 2.0 / OpenID Connect authorization server. Branded in-app as **CDIS Suite**.
 
-- Admin dashboard
-- User dashboard
+## What it is
 
-## Auth modes
+Dhanvantari controls **who is allowed to call which of a healthcare platform's APIs**. End users sign up (with Aadhaar/ABHA identity verification), browse a catalog of the platform's APIs — doctors, appointments, prescriptions, scheduling, telemedicine — and request access to the specific endpoints they need. Administrators review those requests, approve or reject them, and manage each user's API entitlements from a single console. The backend doubles as a standards-compliant OAuth 2.0 / OpenID Connect authorization server, so the same system also authenticates users and issues the tokens that secure that access.
 
-### Local auth (default)
-- DB-seeded admin login on first run (defaults from `.env`):
-  - Username: `Admin`
-  - Password: value from `ADMIN_DEFAULT_PASSWORD`
-- User signup fields:
-  - name
-  - email
-  - phone
-  - city (optional)
-  - password
-  - Aadhaar OTP verification (required before signup submit)
-- User login with email + password.
-- Demo bypass login is disabled by default (`ALLOW_DEMO_LOGIN=false`).
+It solves the access-governance problem that appears once an API platform has more than a handful of consumers: instead of granting credentials ad hoc, every request for access is captured, reviewed, granted per endpoint, auditable, and revocable.
 
-### Optional OAuth (as a client/RP)
-OAuth endpoints are still available if configured:
-- `GET /auth/oauth/login`
-- `GET /auth/oauth/callback`
+## Key features
 
-### Built-in OIDC provider (authorization server)
-This backend also exposes OAuth 2.0 + OpenID Connect endpoints where users authenticate using email/username + password.
+- **Two role-based dashboards from one app** — separate Admin and User experiences (Overview, Settings, and role-specific access views) rendered from a single React SPA.
+- **Browsable API catalog** — healthcare APIs grouped by domain (Doctors, Authentication, Appointments, Prescription incl. speech-to-text and PDF generation, Schedule incl. auto-recurring, Telemedicine) with HTTP method, path, auth requirement, and sample responses.
+- **Generated OpenAPI docs** — an OpenAPI 3.0 spec and embedded Swagger UI, scoped so each user sees only the endpoints granted to them (admins see the full catalog).
+- **Access-request workflow** — users select endpoints and submit access requests with a note; admins see pending counts and approve or reject each request.
+- **Per-user entitlement management** — admins view each user's access profile (granted APIs, request history) and can revoke individual API grants.
+- **User administration** — admin dashboard stats, user listing, and user approve/delete.
+- **Identity verification at signup** — Aadhaar OTP through pluggable providers (mock / ABDM / Sandbox) and an optional ABHA face-authentication handoff (web → Android app deep link → callback → browser poll) with QR code.
+- **Full OAuth 2.0 + OIDC authorization server** — Authorization Code + PKCE, Pushed Authorization Requests (PAR), consent, refresh-token rotation with reuse/family detection, JWKS with automatic signing-key rotation, token introspection and revocation, and admin-managed OAuth clients. Advanced hardening includes JARM signed responses, DPoP- and mTLS-thumbprint-bound tokens, and `private_key_jwt` client authentication.
+- **Security baseline** — Helmet headers, rate limiting, strict CORS allowlist, `httpOnly` signed session cookies, CSRF protection, origin/referer checks on state-changing requests, AES-256-GCM-encrypted state tokens, client-side ECDSA/DPoP request signing, and structured security audit logs.
+- **Pluggable persistence** — a file-backed JSON store by default, or PostgreSQL via `DATABASE_URL`, with SQL migrations and a one-time file→Postgres import.
 
-Minimum implemented flow: Authorization Code + PKCE.
+## Tech stack
 
-Provider endpoints:
-- `GET /.well-known/openid-configuration`
-- `GET /oauth/jwks`
-- `GET /oauth/login` (first-party sign-in UI)
-- `POST /oauth/login`
-- `GET /oauth/consent`
-- `POST /oauth/consent`
-- `POST /oauth/par`
-- `GET /oauth/authorize`
-- `POST /oauth/token`
-- `GET /oauth/userinfo`
-- `POST /oauth/revoke`
-- `POST /oauth/introspect`
-- `GET /oauth/logout`
-- `POST /oauth/register` (admin only)
-- `GET /oauth/clients` (admin only)
-- `POST /oauth/clients/:clientId/rotate-secret` (admin only)
-- `POST /oauth/clients/:clientId/revoke` (admin only)
+- **Frontend:** React 18, Vite 5, plain CSS, Web Crypto API (ECDSA P-256 / DPoP), `qrcode`.
+- **Backend:** Node.js (ES modules), Express 4, `jose` (JWT/JWK), Helmet, `express-rate-limit`, `cors`, `cookie-parser`.
+- **Data:** PostgreSQL 16 (`pg`) or a file-backed JSON store; SQL migrations under `server/src/db/migrations`.
+- **Tooling & deploy:** one-command local-stack and Cloudflare-tunnel scripts, an npm-style project scaffolder, Vercel (frontend hosting).
 
-Important validation enforced:
-- exact `redirect_uri` matching
-- required `state`
-- required PKCE (`S256`)
-- required `nonce` when `openid` scope is requested
-- `prompt` (`none/login/consent`) handling
-- `max_age` handling
-- short-lived one-time authorization codes
-- refresh token rotation with family reuse detection
-- `at_hash`, `auth_time`, `amr`, `acr` claims in ID token
-- login lockout protection (failed-attempt threshold)
+## Architecture
 
-## Security baseline included
+- **`client/`** — React + Vite single-page app. One `App` component renders the auth screens and the role-aware dashboard and talks to the API over credentialed `fetch` with CSRF tokens and DPoP request signing. The API base URL is configured via `VITE_API_BASE_URL` (default `http://localhost:4000`).
+- **`server/`** — Express application. `src/index.js` is the composition root that wires all routes; domain logic lives in focused `*Store` modules (users, sessions, OIDC clients/tokens, the API-docs catalog and access requests, Aadhaar verification, face auth, settings). `src/db/` provides the pluggable persistence layer (file or Postgres) with migrations and import tooling.
+- **`scripts/`** — local stack orchestration, Cloudflare tunnels, and the scaffolding CLI.
 
-- `httpOnly` signed session cookie
-- CSRF token checks for protected POST endpoints
-- Origin/referer validation for state-changing requests
-- Helmet + rate limiting + strict CORS allowlist
-- Pluggable DB state backend:
-  - `DB_MODE=file` (default, `server/data/app-db.json`)
-  - `DB_MODE=postgres` (via `DATABASE_URL`)
-- Structured security audit logs
-- Optional JWKS-based ID token validation for OAuth sessions
-- Encrypted + authenticated state tokens (`AES-256-GCM`)
-- OIDC dashboard flow uses PAR (`request_uri`) to avoid exposing full auth params in browser URL
-- `private_key_jwt` client authentication support for `/oauth/token`, `/oauth/par`, `/oauth/introspect`, `/oauth/revoke`
-- JARM response modes support: `query.jwt`, `form_post.jwt` (signed authorization response JWT)
-- DPoP-bound and mTLS-thumbprint-bound access token support (`cnf` binding)
-- `response_mode=form_post` support to reduce callback query leakage in browser history/logs
-- Strict mode support: mandatory DPoP (+ nonce), header-based mTLS disabled by default, confidential clients can be forced to `private_key_jwt` only
+## Status & links
 
-## API endpoints for dashboards
+- **Status:** active personal project / working prototype.
+- **Live deployment:** https://dhanvantari.vercel.app
 
-- `POST /auth/admin/login`
-- `POST /auth/user/signup`
-- `POST /auth/aadhaar-otp/request`
-- `POST /auth/aadhaar-otp/verify`
-- `POST /auth/face/handoff/init`
-- `GET /auth/face/handoff/:sessionId/status`
-- `POST /auth/face/handoff/callback`
-- `POST /auth/face/handoff/:sessionId/complete`
-- `POST /auth/user/login`
-- `GET /auth/me`
-- `POST /auth/logout`
-- `GET /api/admin/dashboard` (admin only)
-- `GET /api/admin/users` (admin only)
-- `GET /api/user/dashboard` (user only)
+## Running locally
 
-## Run locally
+Requires Node.js 18+ (and PostgreSQL 16 only if you opt into Postgres mode).
 
 ### 1. Server
+
 ```bash
 cd server
-cp .env.example .env
+cp .env.example .env      # then set ADMIN_DEFAULT_PASSWORD and COOKIE_SIGNING_SECRET
 npm install
-npm run dev
+npm run dev               # starts on http://localhost:4000
 ```
 
-Optional Postgres mode:
+An admin account is seeded on first run from `ADMIN_DEFAULT_USERNAME` / `ADMIN_DEFAULT_PASSWORD`. Users self-register through the signup flow.
+
+Optional PostgreSQL mode — set `DB_MODE=postgres` and `DATABASE_URL` in `.env`, then:
+
 ```bash
-cd server
-# set DB_MODE=postgres and DATABASE_URL in .env first
-npm run db:migrate
-# optional: import existing file DB data into postgres tables (one-time)
-npm run db:import-file
-# if re-importing, you can clear target tables first:
-# npm run db:import-file -- --truncate
+npm run db:migrate         # apply schema migrations
+npm run db:import-file      # one-time: import existing file-DB data (optional)
 npm run dev
 ```
 
 ### 2. Client
+
 ```bash
 cd client
 npm install
-npm run dev
+npm run dev                # starts on http://localhost:5173
 ```
 
 Open `http://localhost:5173`.
 
-## One-command Cloudflare tunnel (Dashboard + Backend)
+### One-command local stack
 
-Run from project root:
-
-```bash
-./scripts/start-cloudflare-stack.sh
-```
-
-This will:
-- start backend and client locally on dedicated ports,
-- create 2 free `trycloudflare.com` tunnels,
-- save generated public URLs in JSON:
-  - `.runtime/cloudflare-urls.json`
-
-Stop all related processes:
-
-```bash
-./scripts/stop-cloudflare-stack.sh
-```
-
-## One-command local OAuth stack
-
-Run from project root:
-
-```bash
-./start
-# or
-./scripts/start-local-oauth-stack.sh
-```
-
-What this command does automatically:
-- if `server/.env` is missing, generates secure defaults (cookie secret, face callback secret, admin password)
-- installs server and client dependencies
-- ensures PostgreSQL 16 is available/running (Homebrew path)
-- creates DB `doctorsapp_oauth` if missing
-- runs DB migrations
-- imports `data/app-db.json` (if present)
-- starts backend and client on localhost
-- opens browser automatically to OAuth login/authorize screen
-
-## Package-style installer (npm-like)
-
-You can scaffold this OAuth project into any folder with one command:
-
-```bash
-npm install -g .
-create-doctorsapp-oauth ./my-oauth-app --start
-```
-
-What this command does:
-- copies project starter files into target folder
-- auto-generates `server/.env` with strong secrets and random admin password
-- installs dependencies for `server` and `client`
-- optionally starts stack (`--start`) and opens login flow
-
-Full clean recreate:
-
-```bash
-RESET_OAUTH_STACK=true ./start
-```
-
-Stop local stack:
-
-```bash
-./stop
-# or
-./scripts/stop-local-oauth-stack.sh
-```
+From the project root, `./start` (or `scripts/start-local-oauth-stack.sh`) generates secure defaults if `server/.env` is missing, installs dependencies, ensures/creates the Postgres database, runs migrations, starts both server and client, and opens the login flow. Stop it with `./stop`.
 
 ## Production notes
 
-- Change default seeded admin credentials immediately.
-- Keep `ALLOW_DEMO_LOGIN=false` in production.
-- Keep `STRICT_SESSION_BINDING=true`.
-- Set `OIDC_ISSUER` to your public HTTPS backend URL.
-- For PostgreSQL mode, run `npm run db:migrate` during deployment and before app startup.
-- If migrating from file DB, run `npm run db:import-file` once after migrations (`DB_IMPORT_SOURCE` can override source path).
-- Keep `AADHAAR_OTP_PROVIDER=abdm` in production and disable mock OTP response.
-- Configure `ABDM_CLIENT_ID`, `ABDM_CLIENT_SECRET`, and ABDM endpoints in `server/.env`.
-- If using Sandbox provider, set `AADHAAR_OTP_PROVIDER=sandbox` and configure:
-  - `SANDBOX_API_KEY`, `SANDBOX_API_SECRET`
-  - `SANDBOX_AADHAAR_GENERATE_OTP_PATH` (default: `/kyc/aadhaar/okyc/otp`)
-  - `SANDBOX_AADHAAR_VERIFY_OTP_PATH` (default: `/kyc/aadhaar/okyc/otp/verify`)
-- Keep `NODE_ENV=production` behind HTTPS only.
-- Rotate secrets and monitor security event logs.
+- Change the seeded admin credentials immediately and keep `ALLOW_DEMO_LOGIN=false`.
+- Set `OIDC_ISSUER` to the public HTTPS backend URL and keep `STRICT_SESSION_BINDING=true`.
+- Run `npm run db:migrate` before startup in Postgres mode.
+- Use a real Aadhaar OTP provider (`AADHAAR_OTP_PROVIDER=abdm` or `sandbox`) with credentials configured, and disable mock OTP responses.
+- Serve behind HTTPS with `NODE_ENV=production`, rotate secrets, and monitor the security audit logs.
